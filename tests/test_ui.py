@@ -12,7 +12,7 @@ import pytest
 from pypdf import PdfWriter
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice
 from PySide6.QtGui import QImage
-from PySide6.QtWidgets import QApplication, QInputDialog
+from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
 from technopdf.pdf.models import PdfDocumentInfo, PdfPageInfo
 from technopdf.ui.window import MainWindow
@@ -136,6 +136,8 @@ def test_open_worker_is_retained_and_opens_real_pdf(qapp: QApplication, tmp_path
     assert window.tabs.count() == 1
     assert window._active_state is not None
     assert window._active_state.document.info.page_count == 3
+    assert window._active_state.document.session is not None
+    assert window._active_state.document.unavailable_reason is None
     assert not window._open_jobs
     window.close()
     qapp.processEvents()
@@ -184,5 +186,159 @@ def test_encrypted_open_can_be_cancelled(qapp: QApplication, tmp_path: Path, mon
     assert prompts == ["Password required"]
     assert window.tabs.count() == 0
     assert "cancelled" in window.statusBar().currentMessage().lower()
+    window.close()
+    qapp.processEvents()
+
+
+def test_real_rotate_action_updates_working_copy_without_source_mutation(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hashlib import sha256
+
+    from pypdf import PdfReader
+
+    from technopdf.pdf.operations import ManagedPdfSession
+    from technopdf.pdf.render import PdfiumRenderer
+    from technopdf.ui.window import _RendererDocument
+
+    path = tmp_path / "marker.pdf"
+    _write_pdf(path)
+    original_hash = sha256(path.read_bytes()).digest()
+    monkeypatch.setattr(QInputDialog, "getInt", lambda *_args, **_kwargs: (90, True))
+    work_root = tmp_path / "working"
+    work_root.mkdir()
+
+    def factory(source: Path, password: str | None) -> _RendererDocument:
+        del password
+        session = ManagedPdfSession(
+            source,
+            approved_read_roots=(tmp_path,),
+            approved_write_roots=(work_root,),
+            working_directory=work_root,
+        )
+        return _RendererDocument(
+            renderer=PdfiumRenderer(session.current_path),
+            original_path=source,
+            session=session,
+            approved_read_roots=(tmp_path, work_root),
+            approved_write_roots=(work_root,),
+        )
+
+    window = MainWindow(factory)
+    window.open_path(path)
+    _wait_until(qapp, lambda: window._active_state is not None)
+    state = window._active_state
+    assert state is not None and state.document.session is not None
+    pane = window._active_pane()
+    assert pane is not None
+    pane.thumbnails.item(0).setSelected(True)
+
+    window.rotate_selected_pages()
+    _wait_until(qapp, lambda: state.is_dirty)
+
+    assert path.read_bytes() and sha256(path.read_bytes()).digest() == original_hash
+    assert PdfReader(state.document.operation_path).pages[0].get("/Rotate") == 90
+    assert window.tabs.tabText(window.tabs.indexOf(pane)).endswith("*")
+    state.is_dirty = False
+    window.close()
+    qapp.processEvents()
+
+
+def test_dirty_tab_close_cancel_keeps_document_open(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window = MainWindow(lambda path, _password: _FakeDocument(path))
+    document = _add_document(window, tmp_path / "dirty.pdf")
+    state = window._active_state
+    assert state is not None
+    state.is_dirty = True
+    monkeypatch.setattr(QMessageBox, "exec", lambda _self: 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda _self: None)
+
+    window.close_tab(0)
+
+    assert window.tabs.count() == 1
+    assert not document.closed
+    state.is_dirty = False
+    window.close()
+    qapp.processEvents()
+
+
+def test_save_as_action_saves_rotated_copy_and_marks_clean(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hashlib import sha256
+
+    from pypdf import PdfReader
+
+    from technopdf.pdf.operations import ManagedPdfSession
+    from technopdf.pdf.render import PdfiumRenderer
+    from technopdf.ui.window import _RendererDocument
+
+    source = tmp_path / "source.pdf"
+    output = tmp_path / "rotated-copy.pdf"
+    _write_pdf(source)
+    original_hash = sha256(source.read_bytes()).digest()
+    monkeypatch.setattr(QInputDialog, "getInt", lambda *_args, **_kwargs: (90, True))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args, **_kwargs: (str(output), "PDF"))
+    work_root = tmp_path / "working"
+    work_root.mkdir()
+
+    def factory(path: Path, password: str | None) -> _RendererDocument:
+        del password
+        session = ManagedPdfSession(
+            path,
+            approved_read_roots=(tmp_path,),
+            approved_write_roots=(work_root,),
+            working_directory=work_root,
+        )
+        return _RendererDocument(
+            renderer=PdfiumRenderer(session.current_path),
+            original_path=path,
+            session=session,
+            approved_read_roots=(tmp_path, work_root),
+            approved_write_roots=(work_root,),
+        )
+
+    window = MainWindow(factory)
+    window.open_path(source)
+    _wait_until(qapp, lambda: window._active_state is not None)
+    state = window._active_state
+    pane = window._active_pane()
+    assert state is not None and pane is not None
+    pane.thumbnails.item(0).setSelected(True)
+    window.rotate_selected_pages()
+    _wait_until(qapp, lambda: state.is_dirty)
+
+    window.save_as_action.trigger()
+    _wait_until(qapp, lambda: output.exists() and not state.is_dirty)
+
+    assert sha256(source.read_bytes()).digest() == original_hash
+    reader = PdfReader(output)
+    assert len(reader.pages) == 3
+    assert reader.pages[0].get("/Rotate") == 90
+    window.close()
+    qapp.processEvents()
+
+
+def test_dirty_tab_close_discard_closes_document(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    window = MainWindow(lambda path, _password: _FakeDocument(path))
+    document = _add_document(window, tmp_path / "discard.pdf")
+    state = window._active_state
+    assert state is not None
+    state.is_dirty = True
+    monkeypatch.setattr(QMessageBox, "exec", lambda _self: 0)
+    monkeypatch.setattr(
+        QMessageBox,
+        "clickedButton",
+        lambda self: next(button for button in self.buttons() if button.text() == "Discard"),
+    )
+
+    window.close_tab(0)
+
+    assert window.tabs.count() == 0
+    assert document.closed
     window.close()
     qapp.processEvents()

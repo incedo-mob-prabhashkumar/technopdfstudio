@@ -92,7 +92,7 @@ The Day 1 files were staged after review and committed locally as `ff6eee4` (`Es
 
 ## Day 2 — Native desktop PDF viewer
 
-**State:** Implementation complete; stopped at the Day 2 review boundary. Day 3 has not started.
+**State:** Implementation complete; stopped at the Day 2 review boundary. Day 3 was separately authorized and is recorded below.
 
 ### Delegation and source evidence
 
@@ -134,3 +134,47 @@ The Day 1 files were staged after review and committed locally as `ff6eee4` (`Es
 
 - Day 2 viewer and renderer scope was ready for review with local gates passing; the conditional review fixes above were completed before Day 3 operations work. The optional `pytest-qt` dependency remains unavailable in the environment. Day 3 work is separately authorized and recorded below.
 - Baseline commit: `ff6eee4`. Day 2 changes remain uncommitted. No remote push was performed.
+
+
+## Day 3 — PDF organization and core document operations
+
+**State:** Implementation and automated gates complete; stopped at the Day 3 review boundary. Day 4 has not started.
+
+### Agents, skills, and source review
+
+- Used the configured Rust Repository Analyst, Python Migration Architect, PDF Engine Engineer, PySide6 Desktop Engineer, independent QA/Parity Engineer, and Security/License Auditor roles. Source and independent security/QA reviews were read-only; implementation ownership was split between PDF operations/text/export, Qt UI, and typed tool contracts/status integration.
+- Applied the repository skills `rust-source-analysis`, `python-source-port`, `pdf-engine`, `qt-desktop`, `parity-testing`, and `security-license-review`.
+- At PDFCraft `65eaacb6bf057daedf9e48f0fe203f14bcd08fe6` and craft-libs `0a6e42b80bfd586aee6ee1144aa98cf1ea37a844`, reviewed `crates/organize/src/lib.rs` (`PageWalk`, `walk`, `INHERITABLE`, `rebuild`, page actions), `crates/organize/src/import/combine.rs` (`extract_pages`, `SplitBy`, `split_ranges`, `split`, `combine`, `combine_selected`), `crates/organize/src/import/copy.rs` (`Copier`), `crates/engine/src/session/files.rs`, `crates/engine/src/export.rs`, and automation contracts/tests under `crates/automation/src/{pages,tools,dispatch,assemble}.rs` and `crates/automation/tests/it/{page_actions,find_text,text_copy,automation}.rs`. Also reviewed relevant UI behavior in `crates/ui-egui/src/{panels/pages.rs,workflows/files.rs,app/files.rs,canvas.rs,canvas/zoom.rs,canvas/cache.rs,chrome/doc_tabs.rs}`. References remained read-only.
+
+### Implementation
+
+- Added `src/technopdf/pdf/operations.py`: typed requests/results, inspection, merge, split by inclusive ranges or individual pages, extraction/export, quarter-turn rotation, delete, reorder, one-based public page numbers, validation, managed copy-on-write revisions, rollback, approved roots, atomic no-clobber Save As, and strict output validation.
+- Added `src/technopdf/pdf/text.py`: page/document text extraction, case-configurable search with one-based result pages, UTF-8 export, scanned/no-text distinction, and password-authenticated read-only extraction/search/export. Rewrites of encrypted documents remain blocked.
+- Added `src/technopdf/pdf/export.py`: PNG/JPEG exports through the existing `PdfiumRenderer`, bounded DPI, deterministic names, selected pages, and cleanup on failure.
+- Updated `src/technopdf/ui/window.py`: native Organize actions, merge/split/extract/rotate/delete/reorder, multi-select thumbnails and reorder gesture, Save As, search/result navigation, text export, PNG/JPEG export, background jobs, dirty state and Save As/Discard/Cancel close flow. Destructive delete asks for confirmation.
+- Added `src/technopdf/tools/operation_contracts.py` for source-verified operation names and typed JSON argument contracts. It deliberately does not add dispatch handlers, executor approvals, an MCP server, or an agent.
+- Tests added/extended: `tests/test_operations.py`, `tests/test_text_export.py`, `tests/test_operation_contracts.py`, and `tests/test_ui.py`. Behavior tests cover markers/order, mixed sizes and rotation, inherited page properties, selection bounds, deletion constraints, rollback, source hashes, encrypted text, output parser/render validation, and UI operation/session integration. These are source-guided Python behavior tests, not one-to-one translations of named Rust tests.
+
+### Validation and smoke evidence
+
+- `uv sync --locked --all-extras` — no Day 3 dependency or lockfile changes; prior locked sync remained valid.
+- `uv run pytest -q` — **58 passed** after adding native Save As action coverage and the default working-directory open regression.
+- `uv run ruff check .` — passed.
+- `uv run ruff format --check .` — passed; **41 files already formatted**.
+- `uv run mypy src` — passed; **17 source files, no issues**.
+- `uv build` — passed; source distribution and wheel built.
+- Native Windows launch opened the generated three-page PDF (SHA-256 `875543CE3172CE330321D46951AC69479F0B1A6AA24DDC732FCFCAF818D1E982`); Organize > Rotate visibly rotated page 2 and showed the dirty marker. The Save As dialog opened, but desktop automation could not enter a filename; it was canceled. Native Save As/reopen remains unverified. Automated Qt coverage triggers the actual Save As QAction, independently reopens the output, verifies three pages and page 2 rotation, and confirms the original hash is unchanged. Dirty Discard and Cancel paths are covered; native interactive Save confirmation is not.
+- `pytest-qt` installation remains unavailable due the earlier PyPI DNS failure. Qt UI tests run offscreen under existing pytest.
+- Attempted pinned Rust `cargo test --locked -p pdfcraft-organize --offline` with references untouched. It was blocked by the uncached locked `egui` Git dependency; no Rust/Python differential parity is claimed.
+
+### Preservation, security, and licensing
+
+- Inherited `/Resources`, `/MediaBox`, `/CropBox`, and `/Rotate` behavior is covered. Output is reopened by pypdf and an independent PDFium renderer/parser. PDF operations resolve and enforce explicit approved read/write roots, bound files/pages/render dimensions, use atomic outputs, reject source overwrite, and do not execute PDF JavaScript or transfer documents to cloud services. Passwords are kept out of repr/log errors.
+- Rewrites are refused for encrypted, signed, or structures the selected writer cannot safely preserve, including annotations/links, forms, attachments, bookmarks/outlines, labels, named destinations, actions, tagged structure, and threads. Signature tests use synthetic signature structures, not a cryptographically signed sample. Cyclic/malformed tree defenses largely rely on pypdf limits and were not independently differential-tested.
+- No new dependency or bundled asset was added. Upstream/project notices and license policy remain in place. Qt/PDFium native binary distribution still needs a release-specific audit; LGPL Qt relinking/notices obligations remain.
+
+### Migration, Git, and Day 4 readiness
+
+- `migration/manifest.json` now records Day 3 source files/symbols, destinations, reviewed upstream test locations, Python test mapping, limitations, gate evidence, and the blocked Rust differential attempt. Operation contracts are marked as contracts only; registry handlers are not implemented.
+- Local checkpoints remain Day 1 `ff6eee4` and Day 2 `8247ad4`. Day 3 is uncommitted; no remote push was made. Generated smoke PDF is removed after final checks.
+- Day 3 checkpoint was committed locally after its conditional review smoke: `uv run pytest -q` (58 passed), Ruff check, Ruff format (41 files), and mypy (17 files) all pass. Interactive native Save As/reopen and Rust differential comparison remain evidence gaps. The user has authorized Day 4 following this checkpoint; Day 5 remains unauthorized.

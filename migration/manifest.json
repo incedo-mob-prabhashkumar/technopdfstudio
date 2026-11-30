@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "phase": "day_2_completed_pending_review",
+  "phase": "day_3_completed_pending_review",
   "upstream": {
     "pdfcraft": {
       "repository": "https://github.com/storytold/pdfcraft",
@@ -235,18 +235,17 @@
         "crates/automation/src/error.rs"
       ],
       "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
-      "destination": "src/technopdf/tools/registry.py",
+      "destination": "src/technopdf/tools/operation_contracts.py",
       "strategy": "source_guided_conversion",
-      "implementation_status": "interface_defined",
+      "implementation_status": "typed_operation_contracts_defined_dispatch_not_implemented",
       "implemented_scope": [
-        "ToolSpec",
-        "ToolResult",
-        "ToolHandler",
-        "ToolRegistry"
+        "upstream operation names/schemas mapped to Python requests; no executor handlers or registry dispatch"
       ],
       "upstream_tests": [],
-      "python_tests": [],
-      "test_evidence": "Static type checking passed; dispatch, schema validation, and executor approvals remain unimplemented.",
+      "python_tests": [
+        "tests/test_operation_contracts.py"
+      ],
+      "test_evidence": "Contract schema/mapping tests pass as part of the 56-test project suite; dispatch/approval enforcement remains a later milestone.",
       "parity_status": "not_claimed",
       "parity_evidence": null
     },
@@ -291,16 +290,49 @@
       "module": "page organization operations",
       "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
       "source_paths": [
-        "crates/organize/",
-        "crates/engine/"
+        "crates/organize/src/lib.rs",
+        "crates/organize/src/import/combine.rs",
+        "crates/organize/src/import/copy.rs",
+        "crates/engine/src/session/files.rs",
+        "crates/engine/src/export.rs"
       ],
-      "destination": "src/technopdf/pdf/operations/",
+      "destination": "src/technopdf/pdf/operations.py, src/technopdf/pdf/text.py, src/technopdf/pdf/export.py",
       "strategy": "source_guided_conversion",
       "planned": true,
       "reason": "Convert the MVP merge/split/rotate behavior; exact function and test paths are to be recorded after source inspection.",
-      "upstream_tests": [],
-      "python_tests": [],
-      "parity_evidence": null
+      "upstream_tests": [
+        "crates/organize/src/tests.rs",
+        "crates/automation/tests/it/page_actions.rs",
+        "crates/automation/tests/it/find_text.rs",
+        "crates/automation/tests/it/text_copy.rs",
+        "crates/automation/tests/it/automation.rs",
+        "crates/engine/tests/"
+      ],
+      "python_tests": [
+        "tests/test_operations.py",
+        "tests/test_text_export.py"
+      ],
+      "parity_evidence": null,
+      "implementation_status": "implemented_and_tested_with_explicit_structure_limits",
+      "implemented_scope": [
+        "typed one-based page/range requests and results",
+        "inspect metadata and page information",
+        "merge, range/individual split, extract/export pages",
+        "rotate, delete, reorder pages",
+        "managed copy-on-write working revisions with rollback",
+        "approved roots and atomic validated Save As",
+        "text extraction, search and UTF-8 export",
+        "PNG/JPEG page image export through PdfiumRenderer",
+        "encrypted read-only text extraction with password; encrypted rewrites blocked",
+        "reject document structures the writer cannot safely preserve"
+      ],
+      "test_evidence": "uv run pytest -q: 56 passed; operation and text/export focused coverage includes ordering markers, bounds, rollback, source hashes, inherited attributes, independent PDFium parse/render validation, and encrypted text behavior.",
+      "parity_status": "source_guided_conversion_with_converted_behavior_tests; no Rust/Python differential parity",
+      "limitations": [
+        "Annotations/links, forms, attachments, bookmarks/outlines, labels, named destinations, actions, tagged structure, and threads are refused where not preservable.",
+        "Signature evidence uses synthetic signature dictionaries, not a cryptographically signed fixture; signed documents are refused for rewrite.",
+        "Malformed/cyclic object traversal safety is primarily delegated to pypdf and was not independently differential-tested."
+      ]
     },
     {
       "module": "document sessions and typed tool catalog",
@@ -372,5 +404,96 @@
       "Default UI has no password prompt",
       "Renderer operations serialize globally"
     ]
+  },
+  "day_3": {
+    "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+    "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+    "python_modules": [
+      "src/technopdf/pdf/operations.py",
+      "src/technopdf/pdf/text.py",
+      "src/technopdf/pdf/export.py",
+      "src/technopdf/ui/window.py",
+      "src/technopdf/tools/operation_contracts.py"
+    ],
+    "ui_tests": [
+      "tests/test_ui.py"
+    ],
+    "operation_contract_tests": [
+      "tests/test_operation_contracts.py"
+    ],
+    "upstream_symbols_reviewed": [
+      "PageWalk",
+      "walk",
+      "INHERITABLE",
+      "rebuild",
+      "rotate_pages",
+      "delete_pages",
+      "move_pages",
+      "duplicate_pages",
+      "replace_pages",
+      "extract_pages",
+      "SplitBy",
+      "split_ranges",
+      "split",
+      "combine",
+      "combine_selected",
+      "Copier",
+      "Exporter::text",
+      "Exporter::text_of",
+      "Exporter::png",
+      "Exporter::image",
+      "doc_combine",
+      "doc_split",
+      "page_extract",
+      "page_rotate",
+      "page_delete",
+      "page_move",
+      "page_render",
+      "text_extract",
+      "text_find",
+      "doc_save"
+    ],
+    "validation": {
+      "uv_sync_locked_all_extras": "passed earlier in this locked environment; no dependency or lockfile changes during Day 3",
+      "pytest": "56 passed",
+      "ruff_check": "passed",
+      "ruff_format_check": "passed; 41 files already formatted",
+      "mypy": "passed; 17 source files, no issues",
+      "uv_build": "passed; sdist and wheel built",
+      "native_windows": "CLI launch opened actual three-page PDF; AX tree showed thumbnails for pages 1-3 and page 1/3. Native toolbar screenshot and Open dialog interactions were inconsistent, so no end-to-end UI edit/save claim.",
+      "native_smoke_input_sha256": "F2B6DF07BDB4BBD3A4B98675E2AB24B13BAC9C7A64009FF7997C728CD266908B",
+      "pytest_qt": "unavailable; previous PyPI DNS failure; offscreen Qt integration tests used",
+      "rust_differential": "attempted cargo test --locked -p pdfcraft-organize --offline; blocked because pinned ecolor/egui Git dependency was not cached; references unchanged"
+    },
+    "upstream_tests": [
+      "crates/organize/src/tests.rs",
+      "crates/automation/tests/it/page_actions.rs",
+      "crates/automation/tests/it/find_text.rs",
+      "crates/automation/tests/it/text_copy.rs",
+      "crates/automation/tests/it/automation.rs",
+      "crates/engine/tests/"
+    ],
+    "python_tests": [
+      "tests/test_operations.py",
+      "tests/test_text_export.py",
+      "tests/test_operation_contracts.py",
+      "tests/test_ui.py"
+    ],
+    "test_mapping_note": "Translated the reviewed behavior concepts into deterministic Python tests; these are not one-to-one line-for-line conversions of named Rust integration tests.",
+    "parity_status": "source-guided behavior tests pass; differential parity not established",
+    "tool_registry_status": "contracts only; no handlers/dispatch; scheduled for later registry milestone",
+    "security_and_licensing": [
+      "No dependencies or bundled assets added; project and upstream notices remain intact.",
+      "No cloud transfer, embedded JS execution, or arbitrary shell path.",
+      "Explicit approved read/write roots, symlink-aware path resolution, bounded page/file/image work and atomic output validation.",
+      "Unsupported interactive/semantic structures are refused; Qt/PDFium native binaries still require release-specific audit."
+    ],
+    "git": {
+      "day_1_checkpoint": "ff6eee4",
+      "day_2_checkpoint": "8247ad4",
+      "day_3_committed": false,
+      "remote_push": false
+    },
+    "day_4_readiness": "Review-ready for Day 3 source/behavior and security review; native UI edit/save smoke and differential parity remain evidence gaps. Do not start Day 4 until explicit review approval."
   }
 }

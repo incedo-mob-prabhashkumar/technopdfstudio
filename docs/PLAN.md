@@ -107,4 +107,4 @@ Annotations, text/image insertion, watermarking, OCR, conversion, hybrid RAG, ad
 
 ## Approval state
 
-The user approved this plan and directed Day 1 execution. Day 1 was reviewed and Day 2 was conditionally approved; Day 2 work is authorized through its review boundary. Do not proceed to Day 3 without separate authorization.
+The user approved Day 1, conditionally approved Day 2, separately authorized Day 3, and has now conditionally approved Day 4 after its named Day 3 checkpoint verification. Day 4 implementation is authorized and must stop at its review boundary. Day 5 is not authorized.

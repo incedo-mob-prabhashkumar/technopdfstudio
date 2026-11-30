@@ -9,13 +9,16 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from itertools import count
 from pathlib import Path
 from typing import Protocol, cast
 
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QSize, QStandardPaths, Qt, QThreadPool, Signal, Slot
 from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QDockWidget,
     QFileDialog,
     QInputDialog,
     QLabel,
@@ -24,6 +27,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QPushButton,
     QScrollArea,
     QSpinBox,
     QSplitter,
@@ -33,8 +37,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from technopdf.pdf.export import MAX_EXPORT_DPI, MIN_EXPORT_DPI, ImageFormat, export_page_images
 from technopdf.pdf.interfaces import PageRenderer
 from technopdf.pdf.models import PdfDocumentInfo
+from technopdf.pdf.operations import (
+    ManagedPdfSession,
+    OperationResult,
+    PageRange,
+    delete_pages,
+    export_pages,
+    merge_pdfs,
+    reorder_pages,
+    rotate_pages,
+    split_pdf,
+)
+from technopdf.pdf.text import TextSearchResult, export_text, find_text
 
 
 class DocumentView(Protocol):
@@ -47,6 +64,19 @@ class DocumentView(Protocol):
     def renderer(self) -> PageRenderer: ...
 
     def close(self) -> None: ...
+
+    @property
+    def operation_path(self) -> Path: ...
+
+    @property
+    def session(self) -> ManagedPdfSession | None: ...
+
+    @property
+    def approved_read_roots(self) -> tuple[Path, ...]: ...
+
+    def apply(self, operation: Callable[..., OperationResult], *args: object) -> OperationResult: ...
+
+    def save_as(self, destination: Path, *, overwrite: bool = False) -> Path: ...
 
 
 class _ManagedRenderer(PageRenderer, Protocol):
@@ -61,13 +91,110 @@ class _RendererDocument:
     """Adapt a renderer with document metadata to the viewer session boundary."""
 
     renderer: _ManagedRenderer
+    original_path: Path
+    session: ManagedPdfSession | None = None
+    approved_read_roots: tuple[Path, ...] = ()
+    approved_write_roots: tuple[Path, ...] = ()
+    signed: bool = False
+    unavailable_reason: str | None = None
+    password: str | None = field(default=None, repr=False)
 
     @property
     def info(self) -> PdfDocumentInfo:
-        return self.renderer.info
+        return replace(self.renderer.info, source_path=self.original_path, is_signed=self.signed)
+
+    @property
+    def operation_path(self) -> Path:
+        return self.session.current_path if self.session is not None else self.original_path
+
+    def apply(self, operation: Callable[..., OperationResult], *args: object) -> OperationResult:
+        if self.session is None:
+            raise RuntimeError(self.unavailable_reason or "This PDF is view-only and cannot be rewritten safely")
+        result = self.session.apply(operation, *args)
+        self.renderer.close()
+        from technopdf.pdf.render import PdfiumRenderer
+
+        self.renderer = cast(_ManagedRenderer, PdfiumRenderer(self.session.current_path))
+        return result
+
+    def save_as(self, destination: Path, *, overwrite: bool = False) -> Path:
+        if self.session is None:
+            raise RuntimeError(self.unavailable_reason or "This PDF cannot be saved through the safe rewrite backend")
+        return self.session.save_as(destination, approved_write_roots=(destination.parent,), overwrite=overwrite)
 
     def close(self) -> None:
         self.renderer.close()
+        if self.session is not None:
+            self.session.close()
+        self.password = None
+
+
+class _ThumbnailList(QListWidget):
+    def __init__(self, pane: _DocumentPane) -> None:
+        super().__init__()
+        self._pane = pane
+        self.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        super().dropEvent(event)
+        order = [int(self.item(index).data(Qt.ItemDataRole.UserRole)) for index in range(self.count())]
+        if order != list(range(1, len(order) + 1)):
+            self._pane.owner.reorder_pages(order)
+
+
+class _OperationSignals(QObject):
+    finished = Signal(int, object, str)
+
+
+class _OperationJob(QRunnable):
+    def __init__(self, identifier: int, operation: Callable[[], object]) -> None:
+        super().__init__()
+        self.identifier = identifier
+        self.operation = operation
+        self.signals = _OperationSignals()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            self.signals.finished.emit(self.identifier, self.operation(), "")
+        except Exception as exc:
+            self.signals.finished.emit(self.identifier, None, str(exc))
+
+
+def parse_page_numbers(value: str) -> tuple[int, ...]:
+    """Parse a comma-separated one-based page order for the reorder dialog."""
+    parts = [part.strip() for part in value.split(",")]
+    if not parts or any(not part for part in parts):
+        raise ValueError("Enter page numbers separated by commas")
+    try:
+        pages = tuple(int(part) for part in parts)
+    except ValueError as exc:
+        raise ValueError("Page order must contain only whole page numbers") from exc
+    if any(page < 1 for page in pages):
+        raise ValueError("Page numbers are one-based and must be positive")
+    return pages
+
+
+def parse_page_ranges(value: str) -> tuple[PageRange, ...]:
+    """Parse comma-separated inclusive ranges such as ``1-3,5``."""
+    ranges: list[PageRange] = []
+    for part in value.split(","):
+        token = part.strip()
+        if not token:
+            raise ValueError("Page ranges cannot contain empty entries")
+        try:
+            if "-" in token:
+                first_text, last_text = token.split("-", maxsplit=1)
+                page_range = PageRange(int(first_text.strip()), int(last_text.strip()))
+            else:
+                page = int(token)
+                page_range = PageRange(page, page)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"Invalid page range: {token}") from exc
+        ranges.append(page_range)
+    return tuple(ranges)
 
 
 class _Signals(QObject):
@@ -130,6 +257,7 @@ class _OpenDocument:
     document: DocumentView
     page: int = 1
     zoom: float = 1.0
+    is_dirty: bool = False
     cache: OrderedDict[tuple[int, int], QPixmap] = field(default_factory=OrderedDict)
     generation: int = 0
     thumb_cache: OrderedDict[int, QPixmap] = field(default_factory=OrderedDict)
@@ -142,7 +270,7 @@ class _DocumentPane(QWidget):
         super().__init__()
         self.owner = owner
         self.state = state
-        self.thumbnails = QListWidget()
+        self.thumbnails = _ThumbnailList(self)
         self.thumbnails.setMaximumWidth(190)
         self.thumbnails.setIconSize(QSize(120, 160))
         self.thumbnails.currentRowChanged.connect(self._thumbnail_selected)
@@ -163,8 +291,16 @@ class _DocumentPane(QWidget):
         layout.addWidget(splitter)
         for page in range(state.document.info.page_count):
             item = QListWidgetItem(f"Page {page + 1}")
+            item.setData(Qt.ItemDataRole.UserRole, page + 1)
             self.thumbnails.addItem(item)
         self._update_indicator()
+
+    def rebuild_thumbnails(self) -> None:
+        self.thumbnails.clear()
+        for page in range(self.state.document.info.page_count):
+            item = QListWidgetItem(f"Page {page + 1}")
+            item.setData(Qt.ItemDataRole.UserRole, page + 1)
+            self.thumbnails.addItem(item)
 
     def _thumbnail_selected(self, row: int) -> None:
         if row >= 0:
@@ -206,11 +342,7 @@ class MainWindow(QMainWindow):
         self.resize(1280, 820)
         self.setAcceptDrops(True)
         if open_document is None:
-            from technopdf.pdf.render import PdfiumRenderer
-
-            self._open_factory: Callable[[Path, str | None], DocumentView] = lambda path, password: _RendererDocument(
-                cast(_ManagedRenderer, PdfiumRenderer(path, password=password))
-            )
+            self._open_factory: Callable[[Path, str | None], DocumentView] = self._open_default_document
         else:
             self._open_factory = open_document
         self._documents: dict[int, _OpenDocument] = {}
@@ -226,6 +358,14 @@ class MainWindow(QMainWindow):
         self._opening_generations: dict[Path, int] = {}
         self._open_jobs: dict[Path, _OpenJob] = {}
         self._jobs: dict[int, _RenderJob] = {}
+        self._operation_pool = QThreadPool(self)
+        self._operation_pool.setMaxThreadCount(2)
+        self._operation_ids = count(1)
+        self._operation_jobs: dict[int, _OperationJob] = {}
+        self._operation_callbacks: dict[
+            int, tuple[_OpenDocument | None, str, Callable[[object], None] | None, bool]
+        ] = {}
+        self._busy_documents: set[int] = set()
         self.tabs = QTabWidget()
         self.tabs.setTabsClosable(True)
         self.tabs.currentChanged.connect(self._activate_tab)
@@ -233,8 +373,54 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.tabs)
         self._make_toolbar()
         self._make_menus()
+        self._make_search_panel()
         self.statusBar().showMessage("Ready — documents stay on this device")
         self._apply_theme(False)
+
+    def _open_default_document(self, path: Path, password: str | None) -> DocumentView:
+        from technopdf.pdf.operations import inspect_pdf
+        from technopdf.pdf.render import PdfiumRenderer
+
+        renderer = cast(_ManagedRenderer, PdfiumRenderer(path, password=password))
+        source = path.resolve()
+        temporary_root = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.TempLocation))
+        work_root = temporary_root / "TechnoPDF Studio" / "working"
+        work_root.mkdir(parents=True, exist_ok=True)
+        read_roots: tuple[Path, ...] = (source.parent,)
+        session: ManagedPdfSession | None = None
+        signed = False
+        unavailable: str | None = None
+        if renderer.info.is_encrypted:
+            unavailable = "Encrypted PDFs can be viewed, but safe rewrite operations are not supported."
+        else:
+            try:
+                inspection = inspect_pdf(source, approved_read_roots=read_roots)
+                signed = inspection.has_signatures is True
+                if signed:
+                    unavailable = "Signed PDFs are view-only because rewriting would invalidate their signatures."
+                elif inspection.has_signatures is None:
+                    unavailable = "Signature status could not be verified; rewrite operations are disabled."
+                else:
+                    session = ManagedPdfSession(
+                        source,
+                        approved_read_roots=read_roots,
+                        approved_write_roots=(work_root,),
+                        working_directory=work_root,
+                    )
+            except Exception:
+                unavailable = "Safe rewrite operations are unavailable for this PDF."
+        if session is not None:
+            read_roots = (*read_roots, work_root)
+        return _RendererDocument(
+            renderer=renderer,
+            original_path=source,
+            session=session,
+            approved_read_roots=read_roots,
+            approved_write_roots=(work_root,),
+            signed=signed,
+            unavailable_reason=unavailable,
+            password=password,
+        )
 
     def _make_toolbar(self) -> None:
         toolbar = QToolBar("Viewer")
@@ -281,6 +467,11 @@ class MainWindow(QMainWindow):
         close_action.setShortcut("Ctrl+W")
         close_action.triggered.connect(lambda: self.close_tab(self.tabs.currentIndex()))
         file_menu.addAction(close_action)
+        self.save_as_action = QAction("Save As…", self)
+        self.save_as_action.setShortcut("Ctrl+Shift+S")
+        # QAction.triggered emits a checked bool; do not pass it as the optional state parameter.
+        self.save_as_action.triggered.connect(lambda: self.save_as())
+        file_menu.addAction(self.save_as_action)
         file_menu.addSeparator()
         exit_action = QAction("E&xit", self)
         exit_action.triggered.connect(self.close)
@@ -289,6 +480,504 @@ class MainWindow(QMainWindow):
         self.dark_action = QAction("Dark Theme", self, checkable=True)
         self.dark_action.toggled.connect(self._apply_theme)
         view_menu.addAction(self.dark_action)
+        self.search_action = QAction("Search Text", self)
+        self.search_action.setShortcut("Ctrl+F")
+        self.search_action.triggered.connect(self._show_search)
+        view_menu.addAction(self.search_action)
+
+        self.organize_menu = self.menuBar().addMenu("&Organize")
+        self.organize_menu.addAction("Merge PDFs…", self.merge_documents)
+        self.organize_menu.addAction("Split PDF…", self.split_document)
+        self.organize_menu.addAction("Extract Selected Pages…", self.extract_selected_pages)
+        self.organize_menu.addAction("Rotate Selected Pages…", self.rotate_selected_pages)
+        self.organize_menu.addAction("Delete Selected Pages…", self.delete_selected_pages)
+        self.organize_menu.addAction("Reorder Pages…", self.reorder_pages_dialog)
+        self.organize_menu.addSeparator()
+        self.organize_menu.addAction("Export Text…", self.export_document_text)
+        self.organize_menu.addAction("Export Current Page Image…", self.export_current_image)
+        self.organize_menu.addAction("Export Selected Page Images…", self.export_selected_images)
+
+    def _make_search_panel(self) -> None:
+        self.search_dock = QDockWidget("Text Search", self)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search document text")
+        self.search_button = QPushButton("Search")
+        self.case_sensitive = QCheckBox("Case sensitive")
+        self.search_results = QListWidget()
+        self.search_button.clicked.connect(self.search_document)
+        self.search_input.returnPressed.connect(self.search_document)
+        self.search_results.itemActivated.connect(self._open_search_result)
+        layout.addWidget(self.search_input)
+        layout.addWidget(self.case_sensitive)
+        layout.addWidget(self.search_button)
+        layout.addWidget(self.search_results)
+        self.search_dock.setWidget(content)
+        self.search_dock.hide()
+
+    def _show_search(self) -> None:
+        self.search_dock.show()
+        self.search_input.setFocus()
+
+    def _selected_pages(self, state: _OpenDocument | None = None) -> tuple[int, ...]:
+        pane = self._active_pane() if state is None or state is self._active_state else None
+        if pane is None:
+            pane = next((candidate for candidate in self._panes.values() if candidate.state is state), None)
+        if pane is None:
+            return ()
+        return tuple(sorted(int(item.data(Qt.ItemDataRole.UserRole)) for item in pane.thumbnails.selectedItems()))
+
+    def _require_active_document(self) -> tuple[_DocumentPane, _OpenDocument] | None:
+        pane = self._active_pane()
+        if pane is None or self._active_state is None:
+            QMessageBox.information(self, "No document open", "Open a PDF before using document operations.")
+            return None
+        return pane, self._active_state
+
+    def _require_session(self, state: _OpenDocument) -> ManagedPdfSession | None:
+        session = state.document.session
+        if session is None:
+            reason = getattr(state.document, "unavailable_reason", None)
+            QMessageBox.warning(self, "PDF is view-only", reason or "Safe rewrite operations are unavailable.")
+        return session
+
+    def _run_operation(
+        self,
+        label: str,
+        operation: Callable[[], object],
+        *,
+        state: _OpenDocument | None = None,
+        on_success: Callable[[object], None] | None = None,
+        mutates: bool = False,
+    ) -> None:
+        if state is not None and id(state) in self._busy_documents:
+            self.statusBar().showMessage("An operation is already running for this document")
+            return
+        identifier = next(self._operation_ids)
+        job = _OperationJob(identifier, operation)
+        job.signals.finished.connect(self._operation_finished)
+        self._operation_jobs[identifier] = job
+        self._operation_callbacks[identifier] = (state, label, on_success, mutates)
+        if state is not None:
+            self._busy_documents.add(id(state))
+        self.statusBar().showMessage(f"{label} in progress…")
+        self._operation_pool.start(job)
+
+    @Slot(int, object, str)
+    def _operation_finished(self, identifier: int, result: object, error: str) -> None:
+        self._operation_jobs.pop(identifier, None)
+        operation = self._operation_callbacks.pop(identifier, None)
+        if operation is None:
+            return
+        state, label, on_success, mutates = operation
+        if state is not None:
+            self._busy_documents.discard(id(state))
+        if error:
+            if state is not None and mutates:
+                self._refresh_document_view(state)
+            QMessageBox.critical(self, f"{label} failed", error)
+            self.statusBar().showMessage(f"{label} failed")
+            return
+        if state is not None and mutates:
+            self._refresh_document_view(state, modified=True)
+        if on_success is not None:
+            on_success(result)
+        self.statusBar().showMessage(f"{label} complete")
+
+    def _refresh_document_view(self, state: _OpenDocument, *, modified: bool = False) -> None:
+        pane = next((candidate for candidate in self._panes.values() if candidate.state is state), None)
+        if pane is None:
+            return
+        if modified:
+            state.is_dirty = True
+        state.page = min(state.page, max(1, state.document.info.page_count))
+        state.generation = -1
+        state.cache.clear()
+        state.thumb_cache.clear()
+        index = self.tabs.indexOf(pane)
+        base_title = state.document.info.source_path.name if state.document.info.source_path else "Document"
+        self.tabs.setTabText(index, f"{base_title}{'*' if state.is_dirty else ''}")
+        pane.rebuild_thumbnails()
+        pane.show_page(state.page)
+
+    def _overwrite_allowed(self, path: Path) -> bool:
+        if not path.exists():
+            return False
+        return (
+            QMessageBox.question(
+                self,
+                "Replace existing file?",
+                f"Replace {path.name}?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            == QMessageBox.StandardButton.Yes
+        )
+
+    def save_as(self, state: _OpenDocument | None = None, on_saved: Callable[[], None] | None = None) -> None:
+        if state is None:
+            active = self._require_active_document()
+            if active is None:
+                return
+            _pane, state = active
+        pane = next((candidate for candidate in self._panes.values() if candidate.state is state), None)
+        if pane is None:
+            return
+        if self._require_session(state) is None:
+            return
+        current = state.document.info.source_path
+        suggestion = str(current.with_name(f"{current.stem}_copy.pdf")) if current else "document_copy.pdf"
+        path_text, _ = QFileDialog.getSaveFileName(self, "Save PDF As", suggestion, "PDF documents (*.pdf)")
+        if not path_text:
+            return
+        destination = Path(path_text).expanduser().resolve()
+        overwrite = self._overwrite_allowed(destination)
+        if destination.exists() and not overwrite:
+            return
+
+        def saved(_result: object) -> None:
+            state.is_dirty = False
+            index = self.tabs.indexOf(cast(QWidget, pane))
+            if index < 0:
+                return
+            title = current.name if current else destination.name
+            self.tabs.setTabText(index, title)
+            self.statusBar().showMessage(f"Saved a copy to {destination}")
+            if on_saved is not None:
+                on_saved()
+
+        self._run_operation(
+            "Save As",
+            lambda: state.document.save_as(destination, overwrite=overwrite),
+            state=state,
+            on_success=saved,
+        )
+
+    def merge_documents(self) -> None:
+        sources_text, _ = QFileDialog.getOpenFileNames(self, "Choose PDFs to Merge", "", "PDF documents (*.pdf)")
+        if len(sources_text) < 2:
+            return
+        sources = tuple(Path(value).expanduser().resolve() for value in sources_text)
+        destination_text, _ = QFileDialog.getSaveFileName(
+            self, "Save Merged PDF", "merged.pdf", "PDF documents (*.pdf)"
+        )
+        if not destination_text:
+            return
+        destination = Path(destination_text).expanduser().resolve()
+        overwrite = self._overwrite_allowed(destination)
+        if destination.exists() and not overwrite:
+            return
+        read_roots = tuple(dict.fromkeys(path.parent for path in sources))
+        write_roots = (destination.parent,)
+
+        def open_result(result: object) -> None:
+            self.open_path(cast(OperationResult, result).destination)
+
+        self._run_operation(
+            "Merge PDFs",
+            lambda: merge_pdfs(
+                sources,
+                destination,
+                approved_read_roots=read_roots,
+                approved_write_roots=write_roots,
+                overwrite=overwrite,
+            ),
+            on_success=open_result,
+        )
+
+    def split_document(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        pane, state = active
+        if self._require_session(state) is None:
+            return
+        range_text, accepted = QInputDialog.getText(
+            self,
+            "Split PDF",
+            "Inclusive page ranges (for example 1-3,5). Leave blank to split each page:",
+        )
+        if not accepted:
+            return
+        ranges: tuple[PageRange, ...] | None
+        try:
+            ranges = parse_page_ranges(range_text) if range_text.strip() else None
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid page ranges", str(exc))
+            return
+        directory_text = QFileDialog.getExistingDirectory(self, "Choose Split Output Folder")
+        if not directory_text:
+            return
+        directory = Path(directory_text).expanduser().resolve()
+        document = state.document
+
+        def report(results: object) -> None:
+            outputs = cast(tuple[object, ...], results)
+            self.statusBar().showMessage(f"Created {len(outputs)} split PDF files in {directory}")
+
+        self._run_operation(
+            "Split PDF",
+            lambda: split_pdf(
+                document.operation_path,
+                directory,
+                ranges,
+                approved_read_roots=document.approved_read_roots,
+                approved_write_roots=(directory,),
+            ),
+            state=state,
+            on_success=report,
+        )
+
+    def extract_selected_pages(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        pane, state = active
+        pages = self._selected_pages(state)
+        if not pages:
+            QMessageBox.information(self, "Select pages", "Select one or more page thumbnails to extract.")
+            return
+        path_text, _ = QFileDialog.getSaveFileName(
+            self, "Save Extracted Pages", "extracted.pdf", "PDF documents (*.pdf)"
+        )
+        if not path_text:
+            return
+        destination = Path(path_text).expanduser().resolve()
+        overwrite = self._overwrite_allowed(destination)
+        if destination.exists() and not overwrite:
+            return
+        document = state.document
+
+        def open_result(result: object) -> None:
+            self.open_path(cast(OperationResult, result).destination)
+
+        self._run_operation(
+            "Extract Pages",
+            lambda: export_pages(
+                document.operation_path,
+                destination,
+                pages,
+                approved_read_roots=document.approved_read_roots,
+                approved_write_roots=(destination.parent,),
+                overwrite=overwrite,
+            ),
+            state=state,
+            on_success=open_result,
+        )
+
+    def rotate_selected_pages(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        if self._require_session(state) is None:
+            return
+        pages = self._selected_pages(state)
+        if not pages:
+            QMessageBox.information(self, "Select pages", "Select one or more page thumbnails to rotate.")
+            return
+        degrees, accepted = QInputDialog.getInt(
+            self, "Rotate Pages", "Clockwise rotation in degrees:", 90, -270, 270, 90
+        )
+        if not accepted:
+            return
+        if degrees == 0:
+            return
+        self._run_operation(
+            "Rotate Pages",
+            lambda: state.document.apply(rotate_pages, pages, degrees),
+            state=state,
+            mutates=True,
+        )
+
+    def delete_selected_pages(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        if self._require_session(state) is None:
+            return
+        pages = self._selected_pages(state)
+        if not pages:
+            QMessageBox.information(self, "Select pages", "Select one or more page thumbnails to delete.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Delete pages?",
+            f"Delete {len(pages)} selected page(s) from the working copy?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._run_operation(
+            "Delete Pages",
+            lambda: state.document.apply(delete_pages, pages),
+            state=state,
+            mutates=True,
+        )
+
+    def reorder_pages(self, page_order: list[int] | tuple[int, ...]) -> None:
+        pane = self._active_pane()
+        if pane is None:
+            return
+        state = pane.state
+        if self._require_session(state) is None:
+            pane.rebuild_thumbnails()
+            return
+        if len(page_order) != state.document.info.page_count or set(page_order) != set(
+            range(1, state.document.info.page_count + 1)
+        ):
+            pane.rebuild_thumbnails()
+            QMessageBox.warning(self, "Invalid page order", "Reordering must include each page exactly once.")
+            return
+        order = tuple(page_order)
+        self._run_operation(
+            "Reorder Pages",
+            lambda: state.document.apply(reorder_pages, order),
+            state=state,
+            mutates=True,
+        )
+
+    def reorder_pages_dialog(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        if self._require_session(state) is None:
+            return
+        default_order = ",".join(str(page) for page in range(1, state.document.info.page_count + 1))
+        value, accepted = QInputDialog.getText(
+            self, "Reorder Pages", "Enter every page number once in the new order:", text=default_order
+        )
+        if not accepted:
+            return
+        try:
+            order = parse_page_numbers(value)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid page order", str(exc))
+            return
+        self.reorder_pages(order)
+
+    def search_document(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        query = self.search_input.text()
+        if not query.strip():
+            return
+        document = state.document
+        case_sensitive = self.case_sensitive.isChecked()
+        self.search_results.clear()
+
+        def show_results(value: object) -> None:
+            for hit in cast(tuple[TextSearchResult, ...], value):
+                page_number = hit.page_number
+                item = QListWidgetItem(f"Page {page_number}: {hit.snippet}")
+                item.setData(Qt.ItemDataRole.UserRole, page_number)
+                self.search_results.addItem(item)
+            if self.search_results.count() == 0:
+                self.statusBar().showMessage("No matching text found")
+
+        self._run_operation(
+            "Search Text",
+            lambda: find_text(
+                document.operation_path,
+                query,
+                approved_read_roots=document.approved_read_roots,
+                case_sensitive=case_sensitive,
+                password=getattr(document, "password", None),
+            ),
+            state=state,
+            on_success=show_results,
+        )
+
+    def _open_search_result(self, item: QListWidgetItem) -> None:
+        self.set_page(int(item.data(Qt.ItemDataRole.UserRole)))
+
+    def export_document_text(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        destination_text, _ = QFileDialog.getSaveFileName(
+            self, "Export Document Text", "document.txt", "Text files (*.txt)"
+        )
+        if not destination_text:
+            return
+        destination = Path(destination_text).expanduser().resolve()
+        overwrite = self._overwrite_allowed(destination)
+        if destination.exists() and not overwrite:
+            return
+        document = state.document
+        self._run_operation(
+            "Export Text",
+            lambda: export_text(
+                document.operation_path,
+                destination,
+                approved_read_roots=document.approved_read_roots,
+                approved_write_roots=(destination.parent,),
+                overwrite=overwrite,
+                password=getattr(document, "password", None),
+            ),
+            state=state,
+            on_success=lambda result: self.statusBar().showMessage(f"Exported text to {result}"),
+        )
+
+    def _export_images(self, pages: tuple[int, ...]) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        directory_text = QFileDialog.getExistingDirectory(self, "Choose Image Output Folder")
+        if not directory_text:
+            return
+        directory = Path(directory_text).expanduser().resolve()
+        formats = ("PNG", "JPEG")
+        selected, accepted = QInputDialog.getItem(self, "Image Format", "Export as:", list(formats), 0, False)
+        if not accepted:
+            return
+        image_format = ImageFormat.PNG if selected == "PNG" else ImageFormat.JPEG
+        dpi, accepted = QInputDialog.getInt(
+            self, "Image Resolution", "Resolution (DPI):", 150, MIN_EXPORT_DPI, MAX_EXPORT_DPI
+        )
+        if not accepted:
+            return
+        document = state.document
+        password = getattr(document, "password", None)
+        if document.info.is_encrypted and password is None:
+            QMessageBox.warning(self, "Encrypted PDF", "This image export requires an authenticated PDF session.")
+            return
+        self._run_operation(
+            "Export Images",
+            lambda: export_page_images(
+                document.operation_path,
+                directory,
+                pages,
+                approved_read_roots=document.approved_read_roots,
+                approved_write_roots=(directory,),
+                image_format=image_format,
+                dpi=dpi,
+                password=password,
+            ),
+            state=state,
+            on_success=lambda results: self.statusBar().showMessage(
+                f"Exported {len(cast(tuple[Path, ...], results))} image(s) to {directory}"
+            ),
+        )
+
+    def export_current_image(self) -> None:
+        if self._active_state is not None:
+            self._export_images((self._active_state.page,))
+
+    def export_selected_images(self) -> None:
+        pages = self._selected_pages()
+        if not pages:
+            QMessageBox.information(self, "Select pages", "Select one or more page thumbnails to export as images.")
+            return
+        self._export_images(pages)
 
     def open_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Open PDF", "", "PDF documents (*.pdf)")
@@ -493,6 +1182,24 @@ class MainWindow(QMainWindow):
                 self._opening_tabs.pop(path, None)
                 self._opening_generations[path] = self._opening_generations.get(path, 0) + 1
                 self._open_jobs.pop(path, None)
+        state = self._documents.get(id(pane))
+        if state is not None and id(state) in self._busy_documents:
+            self.statusBar().showMessage("Wait for the document operation to finish before closing it")
+            return
+        if state is not None and state.is_dirty:
+            choice = QMessageBox(self)
+            choice.setWindowTitle("Unsaved PDF changes")
+            choice.setText("This tab has changes in its working copy.")
+            choice.setInformativeText("Save a copy before closing?")
+            save_button = choice.addButton("Save As…", QMessageBox.ButtonRole.AcceptRole)
+            discard_button = choice.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+            choice.addButton(QMessageBox.StandardButton.Cancel)
+            choice.exec()
+            if choice.clickedButton() is save_button:
+                self.save_as(state, lambda: self.close_tab(self.tabs.indexOf(cast(QWidget, pane))))
+                return
+            if choice.clickedButton() is not discard_button:
+                return
         state = self._documents.pop(id(pane), None)
         self._panes.pop(id(pane), None)
         if state:
@@ -527,6 +1234,31 @@ class MainWindow(QMainWindow):
         event.acceptProposedAction()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        dirty = [state for state in self._documents.values() if state.is_dirty]
+        if dirty:
+            if any(id(state) in self._busy_documents for state in dirty):
+                self.statusBar().showMessage("Wait for document operations to finish before closing")
+                event.ignore()
+                return
+            choice = QMessageBox(self)
+            choice.setWindowTitle("Unsaved PDF changes")
+            choice.setText("One or more tabs have changes in their working copies.")
+            choice.setInformativeText("Save a copy before closing the application?")
+            save_button = choice.addButton("Save As…", QMessageBox.ButtonRole.AcceptRole)
+            discard_button = choice.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+            choice.addButton(QMessageBox.StandardButton.Cancel)
+            choice.exec()
+            if choice.clickedButton() is save_button:
+
+                def close_after_save() -> None:
+                    self.close()
+
+                self.save_as(dirty[0], close_after_save)
+                event.ignore()
+                return
+            if choice.clickedButton() is not discard_button:
+                event.ignore()
+                return
         self._pool.clear()
         self._opening_generations.clear()
         self._opening_tabs.clear()
