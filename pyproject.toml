@@ -1,0 +1,70 @@
+[project]
+name = "technopdf-studio"
+version = "0.1.0"
+description = "Native Windows-first PDF desktop application"
+requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+license-files = ["LICENSE", "licenses/upstream/**"]
+dependencies = [
+    "keyring>=25,<27",
+    "mcp>=1,<2",
+    "pikepdf>=9,<11",
+    "pillow>=11,<13",
+    "pypdf>=5,<7",
+    "pypdfium2>=4,<6",
+    "pyside6>=6.8,<7",
+]
+
+[project.optional-dependencies]
+ai = [
+    "deepagents>=0.2,<2",
+    "langchain-google-genai>=2,<5",
+    "langchain-openai>=0.3,<2",
+    "langgraph>=0.6,<2",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.7,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15,<2",
+    "pytest>=8.3,<9",
+    "ruff>=0.11,<1",
+]
+
+[tool.uv]
+package = true
+default-groups = ["dev"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests"]
+extend-exclude = ["references"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+packages = ["technopdf"]
+strict = true
+warn_unreachable = true
+show_error_codes = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.uv.build-backend]
+module-name = "technopdf"
+module-root = "src"
+source-include = ["src/technopdf/py.typed"]
+source-exclude = ["references/**", "tests/**", ".agents/**", ".codex/**"]

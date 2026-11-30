@@ -1,0 +1,198 @@
+{
+  "schema_version": 1,
+  "phase": "day_1_completed_pending_review",
+  "upstream": {
+    "pdfcraft": {
+      "repository": "https://github.com/storytold/pdfcraft",
+      "checked_out_head": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "pinned_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "reference_path": "references/pdfcraft",
+      "license_files": ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "ATTRIBUTION.md", "LICENSES.toml"],
+      "status": "source_revision_recorded"
+    },
+    "craft-libs": {
+      "repository": "https://github.com/storytold/craft-libs",
+      "checked_out_head": "1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24",
+      "pinned_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+      "pin_source": "references/pdfcraft/Cargo.toml and references/pdfcraft/Cargo.lock",
+      "pinned_commit_object_available_locally": true,
+      "reference_path": "references/craft-libs",
+      "license_files": ["LICENSE-APACHE", "LICENSE-MIT", "NOTICE", "ATTRIBUTION.md"],
+      "status": "use_pinned_commit_not_checked_out_head"
+    }
+  },
+  "preliminary_dependency_graph": {
+    "desktop": ["apps/pdfcraft", "crates/ui-egui", "crates/engine", "crates/platform"],
+    "engine_facade": ["crates/render", "crates/organize", "crates/edit", "crates/content", "crates/cos", "crates/model", "crates/geom", "crates/filters", "additional feature crates"],
+    "render": ["crates/cos", "crates/fonts", "crates/geom", "craft-libs:craft-pdf raster", "lopdf"],
+    "automation": ["crates/engine", "crates/render", "crates/organize", "crates/platform", "optional craft-libs MCP/JSON-RPC"],
+    "limitation": "Preliminary from manifests and entry points; Day 1 must resolve and record the full relevant transitive graph at the pinned revisions."
+  },
+  "entries": [
+    {
+      "module": "desktop presentation",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": ["apps/pdfcraft/src/main.rs", "apps/pdfcraft/Cargo.toml", "crates/ui-egui/"],
+      "destination": "src/technopdf/ui/",
+      "strategy": "dependency_replacement",
+      "planned": true,
+      "reason": "Replace egui/eframe frontend with native PySide6 under the project constraint.",
+      "upstream_tests": ["apps/pdfcraft/tests/", "crates/ui-egui/"],
+      "python_tests": [],
+      "parity_evidence": null
+    },
+    {
+      "module": "PDF document model, objects, and filters",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": ["crates/model/", "crates/cos/", "crates/filters/", "crates/content/"],
+      "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+      "destination": "src/technopdf/pdf/",
+      "strategy": "dependency_replacement",
+      "planned": true,
+      "reason": "Use pypdf and pikepdf for PDF structures; port only source-verified business rules absent from these libraries.",
+      "upstream_tests": [],
+      "python_tests": [],
+      "parity_evidence": null
+    },
+    {
+      "module": "geometry primitives, homographies, quadrilateral ordering, and usable quad points",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": [
+        "crates/geom/src/lib.rs",
+        "crates/geom/src/perspective.rs",
+        "crates/geom/src/quad_points.rs"
+      ],
+      "destination": "src/technopdf/pdf/geometry.py",
+      "strategy": "source_guided_conversion",
+      "implementation_status": "implemented_and_tested",
+      "implemented_scope": ["PageRect", "Rotation", "Homography", "order_quad", "usable_quads"],
+      "upstream_tests": [
+        "crates/geom/src/lib.rs::rect_normalises",
+        "crates/geom/src/lib.rs::rotation_normalises_negative_and_large_values",
+        "crates/geom/src/perspective.rs::maps_each_corner_onto_its_target",
+        "crates/geom/src/perspective.rs::a_rectangle_onto_itself_is_the_identity",
+        "crates/geom/src/perspective.rs::the_inverse_takes_points_back",
+        "crates/geom/src/perspective.rs::collinear_or_non_finite_points_have_no_transform",
+        "crates/geom/src/perspective.rs::corners_come_back_in_reading_order_whatever_the_input_order",
+        "crates/geom/src/perspective.rs::concave_degenerate_or_non_finite_quads_are_refused",
+        "crates/geom/src/perspective.rs::foreshortened_tilted_and_large_scale_quads_order_correctly",
+        "crates/geom/src/quad_points.rs::finite_quads_are_all_usable",
+        "crates/geom/src/quad_points.rs::an_all_nan_quad_is_unusable",
+        "crates/geom/src/quad_points.rs::one_non_finite_entry_makes_its_quad_unusable",
+        "crates/geom/src/quad_points.rs::usable_values_come_back_on_the_f32_grid",
+        "crates/geom/src/quad_points.rs::a_non_number_drops_its_quad_without_shifting_the_next",
+        "crates/geom/src/quad_points.rs::a_trailing_partial_group_is_dropped"
+      ],
+      "python_tests": ["tests/test_geometry.py"],
+      "test_evidence": "uv run pytest -q: all 15 converted upstream assertions plus an additional binary32 edge test passed; 16 geometry tests and 22 total project tests passed.",
+      "parity_status": "converted_upstream_assertions_passed; no cross-runtime differential run; not claimed as full crate migration",
+      "parity_evidence": null
+    },
+    {
+      "module": "initial PDF document metadata value objects",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": ["crates/engine/src/document.rs", "crates/model/src/lib.rs"],
+      "destination": "src/technopdf/pdf/models.py",
+      "strategy": "source_guided_conversion",
+      "implementation_status": "foundation_only",
+      "implemented_scope": ["PdfPageInfo one-based numbering and dimensions", "PdfDocumentInfo summary metadata"],
+      "upstream_tests": [],
+      "python_tests": ["tests/test_foundation.py"],
+      "test_evidence": "Document summary validation tests pass; fields do not represent the full upstream Document/Page model.",
+      "parity_status": "not_claimed",
+      "parity_evidence": null
+    },
+    {
+      "module": "PDF reader, writer, renderer, and document session protocols",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": ["crates/engine/src/document.rs", "crates/engine/src/session.rs", "crates/render/src/lib.rs"],
+      "destination": "src/technopdf/pdf/interfaces.py",
+      "strategy": "dependency_replacement",
+      "implementation_status": "interface_defined",
+      "implemented_scope": ["PdfDocumentReader", "PdfDocumentWriter", "PageRenderer", "DocumentSession"],
+      "upstream_tests": [],
+      "python_tests": [],
+      "test_evidence": "Static type checking passed; protocol behavior is not implemented.",
+      "parity_status": "not_claimed",
+      "parity_evidence": null
+    },
+    {
+      "module": "transport-neutral typed tool registry contracts",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": ["crates/automation/src/lib.rs", "crates/automation/src/tools.rs", "crates/automation/src/dispatch.rs", "crates/automation/src/error.rs"],
+      "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+      "destination": "src/technopdf/tools/registry.py",
+      "strategy": "source_guided_conversion",
+      "implementation_status": "interface_defined",
+      "implemented_scope": ["ToolSpec", "ToolResult", "ToolHandler", "ToolRegistry"],
+      "upstream_tests": [],
+      "python_tests": [],
+      "test_evidence": "Static type checking passed; dispatch, schema validation, and executor approvals remain unimplemented.",
+      "parity_status": "not_claimed",
+      "parity_evidence": null
+    },
+    {
+      "module": "page rendering",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": ["crates/render/"],
+      "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+      "destination": "src/technopdf/pdf/render.py",
+      "strategy": "dependency_replacement",
+      "planned": true,
+      "reason": "Use pypdfium2 behind a renderer interface; preserve observed coordinate and display behavior.",
+      "upstream_tests": [],
+      "python_tests": [],
+      "parity_evidence": null
+    },
+    {
+      "module": "page organization operations",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": ["crates/organize/", "crates/engine/"],
+      "destination": "src/technopdf/pdf/operations/",
+      "strategy": "source_guided_conversion",
+      "planned": true,
+      "reason": "Convert the MVP merge/split/rotate behavior; exact function and test paths are to be recorded after source inspection.",
+      "upstream_tests": [],
+      "python_tests": [],
+      "parity_evidence": null
+    },
+    {
+      "module": "document sessions and typed tool catalog",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": ["crates/engine/", "crates/automation/"],
+      "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+      "destination": "src/technopdf/sessions/ and src/technopdf/tools/",
+      "strategy": "source_guided_conversion",
+      "planned": true,
+      "reason": "Preserve source-verified contracts while implementing Python-specific session and typed registry boundaries.",
+      "upstream_tests": [],
+      "python_tests": [],
+      "parity_evidence": null
+    },
+    {
+      "module": "MCP stdio host",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": ["crates/automation/", "Cargo.toml craft-mcp-server/craft-jsonrpc declarations"],
+      "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+      "destination": "src/technopdf/mcp/",
+      "strategy": "dependency_replacement",
+      "planned": true,
+      "reason": "Use the official Python MCP SDK over local STDIO and the shared typed Python registry.",
+      "upstream_tests": [],
+      "python_tests": [],
+      "parity_evidence": null
+    },
+    {
+      "module": "optional document agent",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": ["crates/automation/"],
+      "destination": "src/technopdf/agents/",
+      "strategy": "source_guided_conversion",
+      "planned": true,
+      "reason": "Use required Deep Agents and LangGraph with explicit OpenAI/Gemini BYOK and executor-enforced approvals.",
+      "upstream_tests": [],
+      "python_tests": [],
+      "parity_evidence": null
+    }
+  ]
+}
