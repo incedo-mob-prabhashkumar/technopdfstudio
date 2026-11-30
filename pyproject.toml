@@ -15,6 +15,9 @@ dependencies = [
     "pyside6>=6.8,<7",
 ]
 
+[project.scripts]
+technopdf-studio = "technopdf.__main__:main"
+
 [project.optional-dependencies]
 ai = [
     "deepagents>=0.2,<2",

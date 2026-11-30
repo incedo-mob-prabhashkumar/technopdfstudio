@@ -107,4 +107,4 @@ Annotations, text/image insertion, watermarking, OCR, conversion, hybrid RAG, ad
 
 ## Approval state
 
-The user approved this plan and directed Day 1 execution. Day 1 is complete and awaiting milestone review. Do not start Day 2 until separately authorized after review.
+The user approved this plan and directed Day 1 execution. Day 1 was reviewed and Day 2 was conditionally approved; Day 2 work is authorized through its review boundary. Do not proceed to Day 3 without separate authorization.

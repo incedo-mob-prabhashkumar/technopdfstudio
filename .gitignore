@@ -10,3 +10,16 @@ dist/
 build/
 *.egg-info/
 *.spec
+
+# Local source references and agent tooling are not application deliverables.
+references/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/*/
+.agents/skills/*/*
+!.agents/skills/*/SKILL.md
+.codex/*
+!.codex/agents/
+.codex/agents/*
+!.codex/agents/*.toml

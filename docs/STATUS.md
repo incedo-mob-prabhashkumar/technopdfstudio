@@ -2,7 +2,7 @@
 
 ## Day 1 — Repository analysis and Python foundation
 
-**State:** Complete; stopped at the milestone boundary for review. Day 2 has not started.
+**State:** Complete; at Day 1 closure the viewer milestone had not started.
 
 ### Agents and skills used
 
@@ -84,9 +84,53 @@ Other Day 1 artifacts: `pyproject.toml`, `uv.lock`, `.gitignore`, `.github/workf
 ### Blockers and Day 2 readiness
 
 - No Day 1 implementation blocker. The host itself still exposes Python 3.11 by default; local commands used the managed 3.12 interpreter through uv. CI installs Python 3.12 explicitly.
-- Day 2 is **ready to begin after review**: the package, pinned geometry base, protocols, Qt dependency and CI gates are in place. The Qt window, viewer, render adapter, responsiveness/cancellation behavior, and native UI smoke tests remain Day 2 work.
-- Stop here. Await milestone review before starting the viewer.
+- At Day 1 closure, Day 2 was ready to begin after review: the package, pinned geometry base, protocols, Qt dependency and CI gates were in place. Day 2 was subsequently approved and completed below.
 
 ### Git diff summary
 
-The starter workspace has no commits (`git status` reports `No commits yet on master`), so the new application files appear as untracked additions rather than a conventional tracked diff. Day 1 added the Python foundation, tests, build/CI and license artifacts above; no commits, pushes, releases, or edits to either reference repository were made.
+The Day 1 files were staged after review and committed locally as `ff6eee4` (`Establish Day 1 Python foundation`). No push was made.
+
+## Day 2 — Native desktop PDF viewer
+
+**State:** Implementation complete; stopped at the Day 2 review boundary. Day 3 has not started.
+
+### Delegation and source evidence
+
+- Invoked read-only Rust Repository Analyst and Python Migration Architect agents for source/path analysis, plus PDF Engine Engineer and PySide6 Desktop Engineer for non-overlapping implementation ownership, and an independent QA/Parity Engineer for review. The renderer agent owned `src/technopdf/pdf/render.py` and `tests/test_render.py`; the desktop agent owned `src/technopdf/ui/`, `src/technopdf/__main__.py`, and `tests/test_ui.py`. The primary agent handled integration, manifest/status, launch metadata, and final gates.
+- Applied `.agents/skills/{rust-source-analysis,python-source-port,pdf-engine,qt-desktop,parity-testing,security-license-review}/SKILL.md` workflows. Source agents were read-only.
+- At PDFCraft commit `65eaacb6bf057daedf9e48f0fe203f14bcd08fe6` and craft-libs pin `0a6e42b80bfd586aee6ee1144aa98cf1ea37a844`, inspected actual viewer paths: `crates/render/src/raster.rs`, `crates/render/src/raster/pool.rs`, `crates/engine/src/open.rs`, `crates/ui-egui/src/platform/open_worker.rs`, `crates/ui-egui/src/app/files.rs`, `crates/ui-egui/src/workflows/files.rs`, `crates/ui-egui/src/canvas.rs`, `crates/ui-egui/src/canvas/zoom.rs`, `crates/ui-egui/src/canvas/cache.rs`, `crates/ui-egui/src/panels/pages.rs`, `crates/ui-egui/src/chrome/doc_tabs.rs`, and `apps/pdfcraft/src/main.rs`.
+- Upstream tests reviewed (not run): `crates/render/src/raster/tests.rs`, `crates/render/src/raster/pool.rs`, `crates/ui-egui/tests/it/view.rs`, `crates/ui-egui/tests/it/viewer.rs`, `crates/ui-egui/src/platform/open_worker/tests.rs`, `crates/ui-egui/src/canvas/tests.rs`, and `apps/pdfcraft/src/tests.rs`. Rust rendering and UI use distinct architecture; no Rust/Python pixel parity is claimed.
+
+### Implementation
+
+- `src/technopdf/pdf/render.py` provides `PdfiumRenderer`: opens local documents, captures metadata/page count, reports rotated display dimensions, renders one-based pages and proportional thumbnails as PNG bytes, validates password/encryption behavior, rejects invalid pages, enforces configurable file/dimension/pixel limits, and closes page/bitmap/document native resources explicitly. A process-wide reentrant lock serializes PDFium operations; no native PDFium object crosses the worker boundary. PNG bytes are copied out before the bitmap closes.
+- `src/technopdf/ui/window.py` provides a native `QMainWindow` with menus, open dialog, toolbar, document tabs, thumbnail list, scrollable page view, page navigation, zoom and fit controls, drag-and-drop, light/dark themes, duplicate-open handling, errors, and close cleanup. Document open uses a background QRunnable; rendering uses a single-thread `QThreadPool`, monotonic request IDs, per-document request ownership, stale-result rejection, lazy nearby thumbnails, bounded page/thumbnail pixmap caches, and signal delivery back to the UI thread. Each tab owns its document adapter and renderer.
+- `src/technopdf/__main__.py` and the `technopdf-studio` project script provide launch entry points. `PdfiumRenderer` operations are read-only; opening/viewing does not write the source file.
+- `tests/test_render.py` uses deterministic pypdf-generated fixtures for multi-page/mixed-size, rotated, invalid, encrypted, scale/thumbnail, limit, invalid-page, and close behavior. `tests/test_ui.py` covers tabs, page navigation, zoom, close lifecycle, and stale rendering rejection.
+- `.gitignore` now excludes `references/`, `.agents/`, `.codex/`, `.venv/`, uv caches, Python caches, and build outputs. Pinned upstream notices/licenses remain in `licenses/upstream/`.
+
+### Validation evidence
+
+- `uv sync --locked --all-extras` — passed (107 packages resolved; 104 installed for this Windows platform).
+- `uv run pytest -q` — passed: **29 passed**.
+- `uv run ruff check .` — passed.
+- `uv run ruff format --check .` — passed: **25 files already formatted**.
+- `uv run mypy src` — passed: **13 source files, no issues**.
+- `uv build` — passed for sdist and wheel. Day 1 package inspection already established reference trees are excluded and upstream notices included; the Day 2 packaging metadata now also exposes the native launch script.
+- `uv run pytest -q tests/test_ui.py` with `QT_QPA_PLATFORM=offscreen` — **5 passed**, including background document-open retention and encrypted-PDF prompt/retry/cancel cases. A native Windows run of `uv run technopdf-studio day2-smoke.pdf` opened a real three-page PDF, displayed all three rendered thumbnails, navigated from page 1/3 to 2/3, visibly zoomed, and closed with Ctrl+W. SHA-256 before and after the viewer run was unchanged: `171F66042133EE0D290156092BA73E9649E76CAA21DB13F2473957A3E26C4EC7`.
+- A pytest-qt add attempt could not reach PyPI because DNS/network access was unavailable; Qt UI tests use PySide6 and Qt's offscreen platform with existing pytest.
+- `uv add --dev pytest-qt>=4.4,<5` — not completed: PyPI DNS lookup failed. This did not modify `uv.lock`; no pytest-qt dependency is claimed.
+- Initial integration review caught and corrected a rotated-dimension assertion, UI runtime protocol validation, renderer adapter wrapping, UI thread opening, and strict typing/lint issues. Final gate results above are post-fix.
+
+### Security, license, and limitations
+
+- Password strings are passed only to PDFium and are not logged. Errors are generic at PDFium parse boundaries; no embedded JavaScript is executed and no cloud transfer is present. Input PDF reads are bounded by file-size and rendering limits.
+- This viewer scope has no writer, so it does not alter source files. It does not claim signature preservation or incremental save behavior.
+- pypdfium2/PDFium and pypdf are native/parser dependencies handling untrusted data. The audit artifacts and Qt LGPL relinking/notices requirement from Day 1 remain applicable; a release-specific audit of the actual bundled native runtime is still required.
+- UI scale controls render the current page; lazy loading is current page plus a two-page neighborhood for thumbnails, not continuous multi-page scrolling. Fit dimensions are based on page metadata. Native rendering remains serialized globally, which favors safety over parallel throughput.
+- The renderer does not implement PDFCraft's tile renderer/cache strategy and uses dependency replacement, so no rendering pixel parity is asserted. UI behavior is tested with deterministic local session doubles and a native launch; native full document visual verification and independent PDF validator comparison were not run.
+
+### Day 3 readiness and Git
+
+- Day 2 viewer and renderer scope was ready for review with local gates passing; the conditional review fixes above were completed before Day 3 operations work. The optional `pytest-qt` dependency remains unavailable in the environment. Day 3 work is separately authorized and recorded below.
+- Baseline commit: `ff6eee4`. Day 2 changes remain uncommitted. No remote push was performed.
