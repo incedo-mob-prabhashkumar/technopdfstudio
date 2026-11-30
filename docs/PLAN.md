@@ -2,9 +2,35 @@
 
 ## Objective and constraints
 
-Deliver a usable Windows-first native desktop MVP using Python 3.12, uv and PySide6. Keep ordinary PDF work offline. Use pypdf and pikepdf for PDF object operations, pypdfium2 for rendering, Pillow for image handling, Deep Agents and LangGraph for the optional agent layer, OS keyring for BYOK secrets, and the official Python MCP SDK over local STDIO. Do not ship a Rust runtime or a mandatory web service. Preserve Apache-2.0 project licensing and all applicable upstream notices. Do not publish or push without explicit approval.
+Deliver a functional Windows-first native PDF editor and creator using Python 3.12, uv and PySide6. Conventional PDF processing must work offline and without API keys. Use open-source dependencies, preserve Apache-2.0 project licensing and all applicable upstream notices, and do not ship a Rust runtime, web application, Electron or FastAPI service. Do not publish or push without explicit approval.
 
-This is a source-guided migration plan, not a promise of complete PDFCraft parity. The initial scope is viewer, merge, split/extract, rotate, safe Save As, one optional agent with OpenAI and Gemini BYOK, and a local MCP server. Keep advanced editing, OCR, signatures and other broad PDFCraft features out of this MVP unless a review explicitly changes scope.
+This is a source-guided migration plan. It is not a promise of complete PDFCraft parity. The original narrow MVP schedule is superseded by the phased native-editor roadmap below. Deep Agents, BYOK, and MCP are suspended until separately approved; they are not prerequisites for ordinary editing.
+
+## Revised expansion roadmap — implementation in progress
+
+The source-backed comparison is in `docs/FEATURE_INVENTORY.md`; design proposals are in `docs/CREATION_ARCHITECTURE.md` and `docs/EDITING_ARCHITECTURE.md`; baseline gaps and native evidence are in `docs/FUNCTIONAL_GAP_ANALYSIS.md` and `docs/E2E_TEST_REPORT.md`. The user has now authorized implementation through this roadmap. Work one phase at a time, meet its exit gate, update evidence, then continue to the next phase. Do not implement all phases in one undifferentiated change.
+
+| Phase | Scope | Exit gate |
+|---|---|---|
+| P0 — Functional recovery | Route every existing mutation/export through shared services and executor; complete native Save As/reopen; document actual native UI actions and screenshots; independently validate outputs and original preservation | Each existing feature has an action-to-executor path, native evidence, reopened output checks where it writes, and documented exceptions |
+| P1 — Creation foundation | New blank PDF, standard/custom page sizes and orientation, session creation, add/insert/duplicate pages, safe save/reopen, undo/redo | Native create/save/reopen works; page tree, boxes, revision history and original preservation independently checked |
+| P2 — Text/image creation | Create from text/images, add text/images to pages, bounded layout and image decode | Supported fonts/scripts and image formats documented; outputs reopen/render/extract correctly; invalid inputs roll back |
+| P3 — Interactive canvas and content editing | Coordinate-aware selection; added text/image transforms; safe existing text edit/replace/style; existing image move/resize/rotate/replace/delete; pinned-source font/content work | Per-object support/refusal matrix, native editing E2E, undo/redo, independent parse/render and source preservation |
+| P4 — Annotations and page design | Markup/comments/shapes/stamps/links, watermarks, headers/footers/page numbers, crop/resize | Standard-viewer interoperability, geometry and appearance tests, native workflows and safe persistence |
+| P5 — Forms and visual Fill & Sign | Read/fill supported AcroForms, field authoring by supported types, appearances; separately labeled visual signatures | Field-specific reopen/interoperability tests; embedded JS stays disabled; visual signature is never described as digital |
+| P6 — Cryptography and destructive processing | Encryption/password writing; incremental cryptographic signing/validation; fail-closed redaction/sanitization; optimizer | Separate security review for each; signature-byte preservation and redaction residue proofs; hostile PDF corpus; explicit refusal behavior |
+| P7 — Interoperability and breadth | Optional LibreOffice input conversion; semantic exports; OCR, accessibility, compare, print, preflight and other selected workflows | Scope and dependencies selected individually; license/security audit; offline and missing-dependency behavior; native E2E for each claim |
+| P8 — Release verification | Full quality gates, SBOM/notices, supported Windows packaging, clean-machine validation | All mandatory gates pass; no unsupported release claims; publishing remains separate approval |
+
+Effort estimates are relative rather than calendar commitments: P0 2/5; P1 3/5; P2 3/5; P3 5/5; P4 3/5; P5 4/5; P6 5/5; P7 3–5/5 per selected capability; P8 4/5. Phases may be split further at each review gate; no phase implies all later phases are approved.
+
+### Existing repository skills and agent roles
+
+Use the existing `rust_repository_analyst`, `pdf_engine_engineer`, `pyside6_desktop_engineer`, `qa_parity_testing_engineer`, and `security_license_auditor` roles for bounded work. The new repository skills under `.agents/skills/` provide feature-specific instructions for creation, text/content/image editing, fonts, canvas, annotations, forms, conversion, desktop E2E, upstream UI parity, and functional audits. Assign read-only source analysis separately from implementation; keep each feature phase reviewable and stop at its gate.
+
+### Suspended work
+
+Day 5 Deep Agents/OpenAI-Gemini BYOK and Day 6 MCP/permissions remain suspended by the user. Do not implement, resume, or treat them as dependencies of the editor roadmap unless the user later authorizes them explicitly.
 
 ## Preliminary architecture analysis
 

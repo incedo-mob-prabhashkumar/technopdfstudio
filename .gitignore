@@ -23,3 +23,22 @@ references/
 !.codex/agents/
 .codex/agents/*
 !.codex/agents/*.toml
+
+# Generated local E2E fixtures and outputs
+/p0-actions.pdf
+/p0-delete.pdf
+/p0-export.txt
+/p0-extract.pdf
+/p0-reorder.pdf
+/p0imageout/
+/p0splitout/
+/p1create.pdf
+/p1edited.pdf
+/p2added.pdf
+/p2image.png
+/p2text.pdf
+/p3edited.pdf
+/revision-000_page_0001.png
+/revision-000_part_001.pdf
+/revision-000_part_002.pdf
+/revision-000_part_003.pdf

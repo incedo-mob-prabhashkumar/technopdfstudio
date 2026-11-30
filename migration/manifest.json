@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "phase": "day_3_completed_pending_review",
+  "phase": "day_4_completed_pending_review",
   "upstream": {
     "pdfcraft": {
       "repository": "https://github.com/storytold/pdfcraft",
@@ -455,13 +455,13 @@
     ],
     "validation": {
       "uv_sync_locked_all_extras": "passed earlier in this locked environment; no dependency or lockfile changes during Day 3",
-      "pytest": "56 passed",
+      "pytest": "58 passed before Day 4; Day 3 gate rerun with the later additions",
       "ruff_check": "passed",
       "ruff_format_check": "passed; 41 files already formatted",
       "mypy": "passed; 17 source files, no issues",
       "uv_build": "passed; sdist and wheel built",
-      "native_windows": "CLI launch opened actual three-page PDF; AX tree showed thumbnails for pages 1-3 and page 1/3. Native toolbar screenshot and Open dialog interactions were inconsistent, so no end-to-end UI edit/save claim.",
-      "native_smoke_input_sha256": "F2B6DF07BDB4BBD3A4B98675E2AB24B13BAC9C7A64009FF7997C728CD266908B",
+      "native_windows": "Opened actual three-page PDF and visibly rotated page 2; dirty marker appeared. Native Save As dialog opened but desktop automation could not enter a filename and was canceled. Automated Qt Save As action/reopen test validates page count, rotation, and unchanged source hash. Dirty Discard/Cancel automated cases pass.",
+      "native_smoke_input_sha256": "875543CE3172CE330321D46951AC69479F0B1A6AA24DDC732FCFCAF818D1E982",
       "pytest_qt": "unavailable; previous PyPI DNS failure; offscreen Qt integration tests used",
       "rust_differential": "attempted cargo test --locked -p pdfcraft-organize --offline; blocked because pinned ecolor/egui Git dependency was not cached; references unchanged"
     },
@@ -491,9 +491,321 @@
     "git": {
       "day_1_checkpoint": "ff6eee4",
       "day_2_checkpoint": "8247ad4",
-      "day_3_committed": false,
+      "day_3_committed": "872299b",
       "remote_push": false
     },
-    "day_4_readiness": "Review-ready for Day 3 source/behavior and security review; native UI edit/save smoke and differential parity remain evidence gaps. Do not start Day 4 until explicit review approval."
+    "day_4_readiness": "User conditionally approved Day 4 after the Day 3 checkpoint check. Native Save As/reopen and Rust differential remain evidence gaps.",
+    "validation_checkpoint": {
+      "pytest": "58 passed",
+      "ruff_check": "passed",
+      "ruff_format_check": "passed; 41 files formatted",
+      "mypy": "passed; 17 source files",
+      "checkpoint": "872299b",
+      "native_rotation": "visually confirmed; native Save As/reopen not completed"
+    }
+  },
+  "day_4": {
+    "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+    "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+    "source_paths_reviewed": [
+      "crates/engine/src/open.rs",
+      "crates/engine/src/doc_state.rs",
+      "crates/engine/src/session/view.rs",
+      "crates/engine/src/history.rs",
+      "crates/engine/src/session/editing.rs",
+      "crates/engine/src/session/save.rs",
+      "crates/automation/src/tools.rs",
+      "crates/automation/src/dispatch.rs",
+      "crates/ui-egui/src/commands/catalog.rs",
+      "crates/ui-egui/src/commands.rs",
+      "crates/ui-egui/src/canvas/cache.rs"
+    ],
+    "python_modules": [
+      "src/technopdf/sessions.py",
+      "src/technopdf/pdf/operations.py",
+      "src/technopdf/tools/registry.py",
+      "src/technopdf/tools/executor.py",
+      "src/technopdf/tools/commands.py",
+      "src/technopdf/ui/window.py"
+    ],
+    "python_tests": [
+      "tests/test_sessions_executor.py",
+      "tests/test_operations.py",
+      "tests/test_ui.py"
+    ],
+    "validation": {
+      "pytest": "62 passed",
+      "ruff_check": "passed",
+      "ruff_format_check": "passed; 45 files formatted",
+      "mypy": "passed; 20 source files",
+      "uv_commands": "blocked after adding direct Pydantic dependency: registry metadata unavailable in offline cache; equivalent tests/lint/type gates run from existing Python 3.12 venv",
+      "rust_differential": "not run; pinned Rust test build remains blocked by uncached egui Git dependency"
+    },
+    "implementation_status": "sessions_history_and_executor_implemented; contracts beyond session page mutations remain schema-only",
+    "parity_status": "source-guided conversion; no runtime differential parity claim",
+    "git": {
+      "checkpoint": false,
+      "remote_push": false
+    },
+    "day_5_authorized": false
+  },
+  "feature_inventory": {
+    "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+    "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+    "source_paths_reviewed": [
+      "crates/create/src/",
+      "crates/create/src/office.rs",
+      "crates/create/README.md",
+      "crates/edit/src/",
+      "crates/content/src/",
+      "crates/fonts/src/",
+      "crates/annot/src/",
+      "crates/forms/src/",
+      "crates/sign/src/",
+      "crates/organize/src/",
+      "crates/optimize/src/",
+      "crates/redact/src/",
+      "crates/crypt/src/",
+      "crates/engine/src/",
+      "crates/automation/src/",
+      "crates/ui-egui/src/workflows/",
+      "crates/ui-egui/src/canvas/",
+      "crates/ui-egui/src/panels/",
+      "crates/ui-egui/src/tools/"
+    ],
+    "source_tests_reviewed_not_run": [
+      "crates/create/src/tests.rs",
+      "crates/create/../automation/tests/it/create.rs",
+      "crates/edit/src/tests.rs",
+      "crates/annot/src/tests.rs",
+      "crates/forms/src/tests.rs",
+      "crates/sign/tests/it/",
+      "crates/optimize/tests/",
+      "crates/redact/tests/",
+      "crates/organize/src/tests.rs",
+      "crates/automation/tests/it/",
+      "crates/ui-egui/tests/it/"
+    ],
+    "rust_tests_run": false,
+    "parity_claim": "none; source inspection and test inspection only; no Rust/Python differential execution",
+    "python_state_summary": {
+      "native_smoke_observed": [
+        "open three-page PDF and render/navigation",
+        "rotate page 2; undo/redo and original preservation",
+        "merge/split/extract/reorder/delete/search/text/image export",
+        "blank PDF creation, insert/duplicate, undo/redo, Save As and reopen",
+        "create from text; add text/image; Save As/reopen",
+        "edit app-added text; move/resize app-added image; undo/redo; Save As/reopen"
+      ],
+      "native_save_as_reopen": "verified for page rotation: native Save As, second-tab reopen, three-page output, page-2 rotation 90, original SHA-256 unchanged",
+      "creation_content_edit_annotations_forms_signatures_redaction": "P1/P2 blank/text/image creation implemented and natively verified; P3 supports added-text editing, restricted source-authored WinAnsi line replacement for fixed-width Courier or explicit-width simple fonts, and isolated image move/resize/rotate/replace/delete. General text/style editing, annotations, forms, signatures and redaction remain missing.",
+      "page_operations": "implemented with automated coverage; rotate additionally observed natively",
+      "executor_integration": "page operations and file export commands through ToolExecutor; P1/P2 creation and P3 supported added-content edit commands through session executor",
+      "evidence_document": "docs/FEATURE_INVENTORY.md"
+    },
+    "skills_created": [
+      ".agents/skills/pdf-creation/SKILL.md",
+      ".agents/skills/pdf-content-editing/SKILL.md",
+      ".agents/skills/pdf-text-editing/SKILL.md",
+      ".agents/skills/pdf-image-editing/SKILL.md",
+      ".agents/skills/pdf-font-engine/SKILL.md",
+      ".agents/skills/pdf-interactive-canvas/SKILL.md",
+      ".agents/skills/pdf-annotations/SKILL.md",
+      ".agents/skills/pdf-forms/SKILL.md",
+      ".agents/skills/pdf-document-conversion/SKILL.md",
+      ".agents/skills/desktop-e2e-testing/SKILL.md",
+      ".agents/skills/upstream-ui-parity/SKILL.md",
+      ".agents/skills/functional-feature-audit/SKILL.md"
+    ]
+  },
+  "planning_expansion": {
+    "status": "implementation_in_progress",
+    "day_5_deep_agents_byok": "suspended_by_user",
+    "day_6_mcp": "suspended_by_user",
+    "implementation_started": true,
+    "p1_creation_pages": {
+      "status": "complete",
+      "upstream": {
+        "pdfcraft_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+        "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+        "source_paths": [
+          "crates/create/src/lib.rs::blank",
+          "crates/automation/src/assemble.rs::doc_create",
+          "crates/automation/src/assemble.rs::insert_blank",
+          "crates/engine/src/edit/run.rs::{InsertBlankPage,DuplicatePages}"
+        ]
+      },
+      "destinations": [
+        "src/technopdf/pdf/operations.py",
+        "src/technopdf/tools/commands.py",
+        "src/technopdf/ui/window.py"
+      ],
+      "strategy": "source_guided_conversion",
+      "scope": [
+        "blank PDF creation with Letter/A4/Legal/custom point sizes, orientation and bounded page count",
+        "insert blank page with upstream neighboring-page size default",
+        "duplicate selected pages at a one-based insertion position",
+        "managed session revisions, executor approvals and safe Save As"
+      ],
+      "python_tests": "tests/test_operations.py, tests/test_sessions_executor.py, tests/test_ui.py; full pytest -q: 77 passed",
+      "parity_evidence": "Automated pypdf checks verify page boxes, page count, insertion/duplicate order, and unchanged source hash. Native E2E created a Letter portrait PDF, inserted and duplicated pages, verified undo/redo, saved to a separate path, reopened in a second tab, and displayed 3 rendered pages. Native workflow evidence does not establish full PDFCraft parity.",
+      "quality_gates": "Ruff check and format pass; mypy src passes (20 modules); pytest -q: 77 passed",
+      "native_e2e_status": "Passed 2026-11-30: native blank creation, insert, duplicate, undo/redo, Save As, and reopen verified. Source SHA-256 b37a58fb510237b6b60b1e610deecd3eb013ff71836b831faf66958f83affbe3 remained unchanged; output p1edited.pdf SHA-256 1c1ff870b8f82fd492c3cc996d6e09856e92562044e8415b513aa975dd87a13a; pypdf confirms three 612x792 pt pages; PDFium rendered all three."
+    },
+    "p0_executor_file_commands": {
+      "source": [
+        "crates/automation/src/{tools,dispatch,assemble}.rs",
+        "crates/engine/src/{session,export}.rs"
+      ],
+      "destination": [
+        "src/technopdf/tools/commands.py",
+        "src/technopdf/tools/executor.py",
+        "src/technopdf/ui/window.py"
+      ],
+      "registered_commands": [
+        "doc_combine",
+        "doc_split",
+        "page_extract",
+        "text_extract",
+        "text_find",
+        "text_export",
+        "page_export_image"
+      ],
+      "python_tests": "tests/test_file_commands.py (9 passed)",
+      "desktop_integration": "merge/split/extract/search/text export/image export and page rotate/delete/reorder/undo/redo dispatch through ToolExecutor",
+      "quality_gates": "Ruff check/format, mypy src, pytest -q: 68 passed",
+      "native_merge": "Organize > Merge PDFs; two selected files; result reopened in second native tab; independent 3-page box/order validation; source/output hashes in docs/E2E_TEST_REPORT.md",
+      "native_file_action_evidence": "2026-11-30: text search BETA->page 2; text export ALPHA/BETA/GAMMA; split blank ranges -> three one-page PDFs; page 2 extraction -> one-page PDF opened in second tab; PNG export decoded at 625x1042; reorder 3,2,1 -> GAMMA/BETA/ALPHA; delete selected page -> two-page output GAMMA/ALPHA. Independent validation and source preservation recorded in docs/E2E_TEST_REPORT.md.",
+      "native_file_action_hashes": {
+        "source": "9D25D88A41138C088EB24942BD1320630657E4EAF3774A05921523887FC9E508",
+        "reorder_output": "B5D25686CA9BFC248AB736828B949226BF16EDC7A48A2F725026B30780A4737F",
+        "delete_output": "3EB6B925A9B7CE42101F38A54C3B4625785D65F17279DB7B0ADA607BEE044D1B"
+      },
+      "callback_regression": "executor ToolResult.destination callback mismatch fixed; tests/test_ui.py::test_merge_action_opens_executor_result"
+    },
+    "native_save_as_reopen": {
+      "fixture": "p0-saveas-source.pdf (3 pages; source SHA-256 f67106d98d821fee42f3f32c5a8e1037b1eae412f6b217d1d068d296dd53b41b)",
+      "workflow": "native page 2 rotate 90 degrees; Save As p0saveasoutput.pdf; reopen in second native tab",
+      "output_validation": "pypdf independently reopened output: 3 pages, page 2 /Rotate=90; output SHA-256 c6afa970a16d1d02f715af441d6005f3e288efa9ef895d5291318a63a250fc11",
+      "source_preservation": "source hash unchanged",
+      "scope_limit": "native Save As/reopen verified for rotate workflow; native E2E covers merge, split, extraction, search, text/image export, delete, and reorder; explicit folder navigation verified split/image destinations"
+    },
+    "plan_document": "docs/PLAN.md",
+    "complexity_and_gaps": "docs/FUNCTIONAL_GAP_ANALYSIS.md",
+    "phase_order": [
+      "P0 recovery and native save/reopen",
+      "P1 blank PDFs and pages",
+      "P2 text/image creation",
+      "P3 interactive canvas and content editing",
+      "P4 annotations and page design",
+      "P5 forms and visual Fill & Sign",
+      "P6 cryptography/redaction/optimization",
+      "P7 selected conversion and broader workflows",
+      "P8 release verification"
+    ],
+    "p2_text_image_creation": {
+      "status": "complete",
+      "upstream": {
+        "pdfcraft_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+        "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+        "source_paths": [
+          "crates/create/src/lib.rs",
+          "crates/create/src/text_font.rs",
+          "crates/create/README.md",
+          "crates/ui-egui/src/workflows/create_ui.rs"
+        ]
+      },
+      "destinations": [
+        "src/technopdf/pdf/creation.py",
+        "src/technopdf/tools/commands.py",
+        "src/technopdf/ui/window.py"
+      ],
+      "strategy": "bounded_dependency_replacement_and_source_guided_conversion",
+      "scope": [
+        "plain-text PDF creation using Base-14 Helvetica CP1252/WinAnsi",
+        "PNG/JPEG PDF creation with EXIF orientation and white alpha compositing",
+        "page text and image insertion through session executor",
+        "explicit size, page, coordinate, byte and pixel bounds; unsupported scripts/rotated or cropped pages refuse"
+      ],
+      "python_tests": "tests/test_creation.py: 8 focused; full suite: 85 passed",
+      "quality_gates": "pytest 85 passed; Ruff check and format passed; mypy src passed (21 files)",
+      "parity_status": "not claimed; implementation behavior is narrower than pinned upstream font/image pipelines",
+      "native_e2e_status": "Passed 2026-11-30: native text creation, add-text, add-image, Save As p2added.pdf, second-tab reopen and render; independent pypdf and PDFium checks. Source/output hashes recorded in docs/E2E_TEST_REPORT.md.",
+      "source_preservation": "Original p2text.pdf hash unchanged"
+    },
+    "p3_content_editing": {
+      "status": "in_progress",
+      "upstream": {
+        "pdfcraft_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+        "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+        "source_paths": [
+          "crates/edit/src/images.rs",
+          "crates/edit/src/text/",
+          "crates/edit/src/text/rewrite.rs::replace_line/refuse_clipping_text",
+          "crates/edit/src/tests.rs",
+          "crates/automation/src/tools.rs",
+          "crates/ui-egui/src/canvas/",
+          "crates/edit/src/tests.rs"
+        ]
+      },
+      "destinations": [
+        "src/technopdf/pdf/creation.py",
+        "src/technopdf/tools/commands.py",
+        "src/technopdf/ui/window.py"
+      ],
+      "strategy": "bounded_source_guided_conversion; mutate only explicit app-added text streams and unambiguous standalone raster placement streams",
+      "implemented_scope": [
+        "read-only text-run and page image-XObject inventory with exact-byte revision handles",
+        "approximate text bounds and CTM-derived image bounds, with page crop/rotation metadata",
+        "coordinate-aware image click selection and outline for supported unrotated page geometry",
+        "canvas body-drag move and lower-right resize-handle gestures routed to the revision-bound image transform command",
+        "revision-bound move/resize for uniquely resolved, positive axis-aligned image draws in exact q cm Do Q streams",
+        "revision-bound deletion for uniquely resolved, positive axis-aligned image draws in exact q cm Do Q streams",
+        "mark and list app-added Helvetica WinAnsi text blocks",
+        "replace text in one app-added text block via session executor",
+        "list app-added standalone image placements",
+        "move and resize a placement only when content stream is exactly q cm Do Q",
+        "session revision checks, undo/redo and native Organize dialogs",
+        "revision-bound clockwise/counterclockwise rotation for a unique orthogonal image draw in an isolated q cm Do Q stream; refuse flips, skew, shared streams and page-bound overflow",
+        "replace the selected isolated raster draw with bounded PNG/JPEG while preserving its placement matrix and other original-resource uses",
+        "replace one isolated source-authored WinAnsi text line when character/space counts and measured advance match; supports fixed-width Courier and explicit-width simple Type1/TrueType fonts",
+        "canvas click selection for text runs; service refuses unsupported fonts/encodings/metrics, clipping, malformed/shared streams and rotated/cropped pages"
+      ],
+      "python_tests": "tests/test_creation.py covers source Courier and explicit-width simple-font replacement, measured-advance/space/missing-width refusals, extraction/render, undo/redo and source preservation; tests/test_ui.py covers source text selection and executor replacement for both font cases",
+      "quality_gates": "pytest 102 passed; Ruff check passed; Ruff format check passed (66 files); mypy src passed (21 files); manifest JSON valid; git diff --check passed with expected Windows line-ending notices",
+      "parity_status": "partial; restricted simple WinAnsi line replacement preserves measured advance; no general text block/style, font engine, broad canvas, or arbitrary image parity claim",
+      "native_e2e_status": "Passed 2026-11-30: added and edited text, moved/resized /TPImage, Ctrl+Z/Ctrl+Y, Save As p3edited.pdf and second-tab reopen. Independent pypdf confirms revised text and image matrix [96, 0, 0, 64, 150, 100]. Source SHA-256 eb1cdc07909cf15e00e0dbf54af692738809ab28f5e1f87605938c1cbbeebfe4 unchanged; output SHA-256 a7b10f4a91fd873dd2d771c15af4b5843e81d57eff6959d4067bd8de988ff69f.",
+      "remaining": [
+        "native Windows E2E for click selection, drag-move, resize-handle gesture, deletion, rotation, image replacement and supported source text edit/save/reopen",
+        "general source-authored text block replacement, styles and layout",
+        "broader move/resize geometry, resource sharing, clipping and font support; arbitrary object editing",
+        "hostile structure refusal fixtures",
+        "native E2E for every supported matrix entry"
+      ],
+      "latest_validation_2026_11_30": {
+        "pytest": "102 passed",
+        "ruff_check": "passed",
+        "ruff_format_check": "passed; 66 files already formatted",
+        "mypy": "passed; 21 source files",
+        "diff_check": "passed; Windows CRLF notices only",
+        "hidpi_canvas_fix": "Selection and hit-test geometry now use deviceIndependentSize()",
+        "native_selection_e2e": "unverified; Windows common file dialog stopped accepting captured-window input before the post-fix click test",
+        "content_inventory": "Automated Qt real-PDF workflow passed; reports text runs and image draws with exact-byte handles.",
+        "selected_image_transform": "Automated Qt click selection plus revision-bound executor move/resize passed for exact q cm Do Q, axis-aligned images; stale handles refuse. Native Windows interaction and comprehensive hostile-PDF bounds remain unverified.",
+        "image_rotation": "Automated service/executor and offscreen UI dialog test passed: 90-degree clockwise rotation updates inventory bounds and content matrix; extraction and PDFium render remain valid; undo/redo work; source bytes remain unchanged; out-of-page result is refused; dialog cancel leaves session unchanged. Native Windows rotation remains unverified because the common Open dialog would not accept the fixture path.",
+        "image_replacement": "Automated service/executor and offscreen Qt file-picker path pass on a real PDF: PNG replacement preserves the selected draw bounds, retained text and source bytes, updates only its resource reference, produces a blue PDFium-rendered region, supports undo/redo, and rejects invalid image bytes without publishing output. Native Windows file-picker and save/reopen workflow remains unverified.",
+        "source_text_replacement": "Automated real-PDF backend/executor and offscreen Qt UI tests pass for fixed-width Courier and explicit-width simple WinAnsi fonts. Replacement requires equal glyph and space counts plus equal measured advance; unequal advance, spaces, unsupported/missing metrics refuse. Extraction/render, source preservation and executor history verified. Native Windows workflow remains unverified."
+      },
+      "source_paths": [
+        "crates/edit/src/images.rs::ImageChange::Transform",
+        "crates/edit/src/images.rs::ImageChange::Replace",
+        "crates/edit/src/images.rs::change_image",
+        "crates/edit/src/images.rs::turn_by_degrees",
+        "crates/edit/src/tests.rs",
+        "crates/edit/src/text/rewrite.rs::replace_line/refuse_clipping_text",
+        "crates/automation/src/tools.rs",
+        "crates/ui-egui/src/canvas/"
+      ]
+    }
   }
 }

@@ -1445,6 +1445,7 @@ dependencies = [
     { name = "mcp" },
     { name = "pikepdf" },
     { name = "pillow" },
+    { name = "pydantic" },
     { name = "pypdf" },
     { name = "pypdfium2" },
     { name = "pyside6" },

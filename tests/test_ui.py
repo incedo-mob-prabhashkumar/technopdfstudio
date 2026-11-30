@@ -9,7 +9,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from pypdf import PdfWriter
+from pypdf import PdfReader, PdfWriter
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
@@ -139,6 +139,413 @@ def test_open_worker_is_retained_and_opens_real_pdf(qapp: QApplication, tmp_path
     assert window._active_state.document.session is not None
     assert window._active_state.document.unavailable_reason is None
     assert not window._open_jobs
+    window.close()
+    qapp.processEvents()
+
+
+def test_inspect_page_content_action_shows_real_revision_inventory(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from technopdf.pdf.creation import create_text_pdf
+
+    path = tmp_path / "content-inventory.pdf"
+    create_text_pdf(path, "Native inventory text", approved_write_roots=(tmp_path,))
+    window = MainWindow()
+    window.open_path(path)
+    _wait_until(qapp, lambda: window._active_state is not None)
+    state = window._active_state
+    assert state is not None and state.document.session is not None
+    revision = state.document.session.revision
+    shown: list[tuple[str, str]] = []
+    monkeypatch.setattr(QMessageBox, "information", lambda _parent, title, text: shown.append((title, text)))
+
+    window.inspect_page_content_dialog()
+
+    assert shown and shown[0][0] == "Page Content Inventory"
+    assert "Native inventory text" in shown[0][1]
+    assert "Read-only inventory" in shown[0][1]
+    assert state.document.session.revision == revision
+    window.close()
+    qapp.processEvents()
+
+
+def test_supported_image_canvas_click_selects_unrotated_source_image(qapp: QApplication, tmp_path: Path) -> None:
+    from PIL import Image
+
+    from technopdf.pdf.creation import add_image_to_page, create_text_pdf
+
+    source = tmp_path / "canvas-source.pdf"
+    create_text_pdf(source, "Canvas source", approved_write_roots=(tmp_path,))
+    image = tmp_path / "canvas-image.png"
+    Image.new("RGB", (8, 6), "orange").save(image)
+    path = tmp_path / "canvas-image.pdf"
+    add_image_to_page(
+        source,
+        path,
+        1,
+        image.read_bytes(),
+        40,
+        50,
+        80,
+        60,
+        approved_read_roots=(tmp_path,),
+        approved_write_roots=(tmp_path,),
+    )
+    window = MainWindow()
+    window.open_path(path)
+    _wait_until(qapp, lambda: window._active_state is not None)
+    pane = window._active_pane()
+    assert pane is not None
+    _wait_until(qapp, lambda: pane.page_label.pixmap() is not None and not pane.page_label.pixmap().isNull())
+    window.select_added_image_action.setChecked(True)
+
+    window._handle_canvas_click(pane, 80 / 612, 1 - 80 / 792)
+    assert window._selected_image is not None
+
+    assert pane.page_label._selection == pytest.approx((40 / 612, 1 - 110 / 792, 120 / 612, 1 - 50 / 792))
+    assert window._selected_image is not None
+    assert window._selected_image[2]
+    window.close()
+    qapp.processEvents()
+
+
+def test_selected_supported_image_delete_runs_through_native_action(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    from technopdf.pdf.creation import add_image_to_page, create_text_pdf, inspect_page_content
+
+    source = tmp_path / "canvas-delete-source.pdf"
+    create_text_pdf(source, "Keep visible text", approved_write_roots=(tmp_path,))
+    image = tmp_path / "canvas-delete-image.png"
+    Image.new("RGB", (8, 6), "orange").save(image)
+    path = tmp_path / "canvas-delete-image.pdf"
+    add_image_to_page(
+        source,
+        path,
+        1,
+        image.read_bytes(),
+        40,
+        50,
+        80,
+        60,
+        approved_read_roots=(tmp_path,),
+        approved_write_roots=(tmp_path,),
+    )
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes)
+    window = MainWindow()
+    window.open_path(path)
+    _wait_until(qapp, lambda: window._active_state is not None)
+    pane = window._active_pane()
+    assert pane is not None
+    _wait_until(qapp, lambda: pane.page_label.pixmap() is not None)
+    window.select_added_image_action.setChecked(True)
+    window._handle_canvas_click(pane, 80 / 612, 1 - 80 / 792)
+    state = window._active_state
+    assert state is not None and state.document.session is not None
+    window.delete_selected_image()
+    _wait_until(qapp, lambda: state.document.session is not None and state.document.session.revision == 1)
+    assert state.document.session.revision == 1
+    assert not [
+        item for item in inspect_page_content(state.document.session.current_path, 1).objects if item.kind == "image"
+    ]
+    assert "Keep visible text" in (PdfReader(state.document.session.current_path).pages[0].extract_text() or "")
+    window.close()
+    qapp.processEvents()
+
+
+def test_selected_image_rotation_dialog_routes_through_session_executor(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    from technopdf.pdf.creation import add_image_to_page, create_text_pdf, inspect_page_content
+
+    source = tmp_path / "canvas-rotate-source.pdf"
+    create_text_pdf(source, "Keep visible text", approved_write_roots=(tmp_path,))
+    image = tmp_path / "canvas-rotate-image.png"
+    Image.new("RGB", (8, 6), "orange").save(image)
+    path = tmp_path / "canvas-rotate-image.pdf"
+    add_image_to_page(
+        source,
+        path,
+        1,
+        image.read_bytes(),
+        40,
+        50,
+        80,
+        60,
+        approved_read_roots=(tmp_path,),
+        approved_write_roots=(tmp_path,),
+    )
+    prompts: list[float] = []
+
+    def prompt(_parent: object, _title: str, _label: str, value: float, *_args: object) -> tuple[float, bool]:
+        prompts.append(value)
+        return value, len(prompts) > 1
+
+    monkeypatch.setattr(QInputDialog, "getDouble", prompt)
+    window = MainWindow()
+    window.open_path(path)
+    _wait_until(qapp, lambda: window._active_state is not None)
+    pane = window._active_pane()
+    assert pane is not None
+    _wait_until(qapp, lambda: pane.page_label.pixmap() is not None and not pane.page_label.pixmap().isNull())
+    window.select_added_image_action.setChecked(True)
+    window._handle_canvas_click(pane, 80 / 612, 1 - 80 / 792)
+    state = window._active_state
+    assert state is not None and state.document.session is not None
+
+    window.rotate_selected_image_dialog()
+    assert state.document.session.revision == 0  # Cancel leaves the current revision untouched.
+    window.rotate_selected_image_dialog()
+    _wait_until(qapp, lambda: state.document.session is not None and state.document.session.revision == 1)
+    rotated = next(
+        item for item in inspect_page_content(state.document.session.current_path, 1).objects if item.kind == "image"
+    )
+    assert rotated.bounds == pytest.approx((50, 40, 110, 120))
+    assert prompts == [90, 90]
+    assert "Keep visible text" in (PdfReader(state.document.session.current_path).pages[0].extract_text() or "")
+    window.close()
+    qapp.processEvents()
+
+
+def test_selected_image_replacement_dialog_routes_through_session_executor(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    from technopdf.pdf.creation import add_image_to_page, create_text_pdf, inspect_page_content
+
+    errors: list[str] = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda _parent, _title, message: errors.append(message))
+    source = tmp_path / "canvas-replace-source.pdf"
+    create_text_pdf(source, "Keep visible text", approved_write_roots=(tmp_path,))
+    original_image = tmp_path / "canvas-replace-original.png"
+    replacement_image = tmp_path / "canvas-replace-blue.png"
+    Image.new("RGB", (8, 6), "orange").save(original_image)
+    Image.new("RGB", (5, 7), "blue").save(replacement_image)
+    path = tmp_path / "canvas-replace-image.pdf"
+    add_image_to_page(
+        source,
+        path,
+        1,
+        original_image.read_bytes(),
+        40,
+        50,
+        80,
+        60,
+        approved_read_roots=(tmp_path,),
+        approved_write_roots=(tmp_path,),
+    )
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_args, **_kwargs: (str(replacement_image), ""))
+    window = MainWindow()
+    window.open_path(path)
+    _wait_until(qapp, lambda: window._active_state is not None)
+    pane = window._active_pane()
+    assert pane is not None
+    _wait_until(qapp, lambda: pane.page_label.pixmap() is not None and not pane.page_label.pixmap().isNull())
+    window.select_added_image_action.setChecked(True)
+    window._handle_canvas_click(pane, 80 / 612, 1 - 80 / 792)
+    state = window._active_state
+    assert state is not None and state.document.session is not None
+    old_object = next(
+        item for item in inspect_page_content(state.document.session.current_path, 1).objects if item.kind == "image"
+    )
+    window.replace_selected_image_dialog()
+    _wait_until(qapp, lambda: state.document.session is not None and state.document.session.revision == 1)
+    new_object = next(
+        item for item in inspect_page_content(state.document.session.current_path, 1).objects if item.kind == "image"
+    )
+    assert new_object.bounds == pytest.approx(old_object.bounds)
+    assert new_object.resource_name != old_object.resource_name
+    assert not errors
+    assert "Keep visible text" in (PdfReader(state.document.session.current_path).pages[0].extract_text() or "")
+    window.close()
+    qapp.processEvents()
+
+
+def test_selected_image_drag_commits_move_and_resize_through_canvas_gestures(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    from technopdf.pdf.creation import add_image_to_page, create_text_pdf, inspect_page_content
+
+    errors: list[str] = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda _parent, _title, message: errors.append(message))
+
+    source = tmp_path / "canvas-gesture-source.pdf"
+    create_text_pdf(source, "Gesture source", approved_write_roots=(tmp_path,))
+    image = tmp_path / "canvas-gesture-image.png"
+    Image.new("RGB", (8, 6), "orange").save(image)
+    path = tmp_path / "canvas-gesture-image.pdf"
+    add_image_to_page(
+        source,
+        path,
+        1,
+        image.read_bytes(),
+        40,
+        50,
+        80,
+        60,
+        approved_read_roots=(tmp_path,),
+        approved_write_roots=(tmp_path,),
+    )
+    window = MainWindow()
+    window.open_path(path)
+    _wait_until(qapp, lambda: window._active_state is not None)
+    pane = window._active_pane()
+    assert pane is not None
+    _wait_until(qapp, lambda: pane.page_label.pixmap() is not None and not pane.page_label.pixmap().isNull())
+    window.select_added_image_action.setChecked(True)
+    window._handle_canvas_click(pane, 80 / 612, 1 - 80 / 792)
+    assert window._selected_image is not None, window.statusBar().currentMessage()
+    assert window._selected_image[:2] == (id(pane.state), pane.state.page)
+    page_info = pane.state.document.renderer.page_info(pane.state.page)
+    assert (page_info.width_points, page_info.height_points) == pytest.approx((612, 792))
+    pane._canvas_gesture_started(80 / 612, 1 - 80 / 792)
+    assert window._image_gesture is not None, (
+        window._selected_image,
+        pane.state.page,
+        window.statusBar().currentMessage(),
+    )
+    pane._canvas_gesture_moved(100 / 612, 1 - 90 / 792)
+    pane._canvas_gesture_finished(100 / 612, 1 - 90 / 792)
+    state = window._active_state
+    assert state is not None and state.document.session is not None
+    _wait_until(qapp, lambda: errors or (state.document.session is not None and state.document.session.revision == 1))
+    assert not errors
+    _wait_until(qapp, lambda: id(state) not in window._busy_documents)
+    moved = next(
+        item for item in inspect_page_content(state.document.session.current_path, 1).objects if item.kind == "image"
+    )
+    assert moved.bounds == pytest.approx((60, 60, 140, 120))
+
+    _wait_until(qapp, lambda: pane.page_label.pixmap() is not None and not pane.page_label.pixmap().isNull())
+    window.select_added_image_action.setChecked(True)
+    window._handle_canvas_click(pane, 100 / 612, 1 - 90 / 792)
+    assert window._selected_image is not None
+    pane._canvas_gesture_started(140 / 612, 1 - 60 / 792)
+    assert window._image_gesture is not None and window._image_gesture[6] == "resize"
+    pane._canvas_gesture_moved(180 / 612, 1 - 40 / 792)
+    pane._canvas_gesture_finished(180 / 612, 1 - 40 / 792)
+    _wait_until(
+        qapp,
+        lambda: errors or (state.document.session is not None and state.document.session.revision == 2),
+    )
+    assert not errors
+    resized = next(
+        item for item in inspect_page_content(state.document.session.current_path, 1).objects if item.kind == "image"
+    )
+    assert resized.bounds == pytest.approx((60, 40, 180, 120))
+    window.close()
+    qapp.processEvents()
+
+
+def test_supported_source_courier_text_selection_and_replace_ui_flow(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(612, 792)
+    page[NameObject("/Resources")] = DictionaryObject(
+        {
+            NameObject("/Font"): DictionaryObject(
+                {
+                    NameObject("/F1"): DictionaryObject(
+                        {
+                            NameObject("/Type"): NameObject("/Font"),
+                            NameObject("/Subtype"): NameObject("/Type1"),
+                            NameObject("/BaseFont"): NameObject("/Courier"),
+                            NameObject("/Encoding"): NameObject("/WinAnsiEncoding"),
+                        }
+                    )
+                }
+            )
+        }
+    )
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 14 Tf 72 700 Td (ABCDE) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    path = tmp_path / "ui-source-courier.pdf"
+    with path.open("wb") as output:
+        writer.write(output)
+    before_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args, **_kwargs: ("VWXYZ", True))
+    window = MainWindow()
+    window.open_path(path)
+    _wait_until(qapp, lambda: window._active_state is not None)
+    pane = window._active_pane()
+    assert pane is not None
+    _wait_until(qapp, lambda: pane.page_label.pixmap() is not None and not pane.page_label.pixmap().isNull())
+    window.select_source_text_action.setChecked(True)
+    window._handle_canvas_click(pane, 80 / 612, 1 - 700 / 792)
+    assert window._selected_text is not None
+    state = window._active_state
+    assert state is not None and state.document.session is not None
+    monkeypatch.setattr(window, "_run_operation", lambda _label, operation, **_kwargs: operation())
+    window.replace_selected_source_text()
+    assert state.document.session.revision == 1
+    assert "VWXYZ" in (PdfReader(state.document.session.current_path).pages[0].extract_text() or "")
+    assert "ABCDE" not in (PdfReader(state.document.session.current_path).pages[0].extract_text() or "")
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before_hash
+    window.close()
+    qapp.processEvents()
+
+
+def test_supported_width_metric_source_text_is_selectable_and_replaceable_in_ui(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pypdf import PdfWriter
+    from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(612, 792)
+    page[NameObject("/Resources")] = DictionaryObject(
+        {
+            NameObject("/Font"): DictionaryObject(
+                {
+                    NameObject("/F1"): DictionaryObject(
+                        {
+                            NameObject("/Type"): NameObject("/Font"),
+                            NameObject("/Subtype"): NameObject("/Type1"),
+                            NameObject("/BaseFont"): NameObject("/MeasuredFixture"),
+                            NameObject("/Encoding"): NameObject("/WinAnsiEncoding"),
+                            NameObject("/FirstChar"): NumberObject(65),
+                            NameObject("/Widths"): ArrayObject([NumberObject(500), NumberObject(600)]),
+                        }
+                    )
+                }
+            )
+        }
+    )
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 14 Tf 72 700 Td (AB) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    path = tmp_path / "ui-measured-source.pdf"
+    with path.open("wb") as output:
+        writer.write(output)
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args, **_kwargs: ("BA", True))
+    window = MainWindow()
+    window.open_path(path)
+    _wait_until(qapp, lambda: window._active_state is not None)
+    pane = window._active_pane()
+    assert pane is not None
+    _wait_until(qapp, lambda: pane.page_label.pixmap() is not None and not pane.page_label.pixmap().isNull())
+    window.select_source_text_action.setChecked(True)
+    window._handle_canvas_click(pane, 80 / 612, 1 - 700 / 792)
+    assert window._selected_text is not None
+    state = window._active_state
+    assert state is not None and state.document.session is not None
+    window.replace_selected_source_text()
+    _wait_until(qapp, lambda: state.document.session is not None and state.document.session.revision == 1)
+    assert "BA" in (PdfReader(state.document.session.current_path).pages[0].extract_text() or "")
     window.close()
     qapp.processEvents()
 
@@ -317,6 +724,33 @@ def test_save_as_action_saves_rotated_copy_and_marks_clean(
     reader = PdfReader(output)
     assert len(reader.pages) == 3
     assert reader.pages[0].get("/Rotate") == 90
+    window.close()
+    qapp.processEvents()
+
+
+def test_merge_action_opens_executor_result(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pypdf import PdfReader
+
+    first = tmp_path / "first.pdf"
+    second = tmp_path / "second.pdf"
+    output = tmp_path / "merged-ui.pdf"
+    _write_pdf(first)
+    _write_pdf(second)
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *_args, **_kwargs: ([str(first), str(second)], "PDF"))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_args, **_kwargs: (str(output), "PDF"))
+
+    window = MainWindow()
+    window.merge_documents()
+    _wait_until(qapp, lambda: output.exists() and not window._operation_jobs)
+    _wait_until(qapp, lambda: not window._opening)
+
+    assert len(PdfReader(output).pages) == 6
+    assert window.tabs.count() == 1
+    assert window._active_state is not None
+    assert window._active_state.document.info.page_count == 6
+    assert window.statusBar().currentMessage().endswith("merged-ui.pdf")
     window.close()
     qapp.processEvents()
 

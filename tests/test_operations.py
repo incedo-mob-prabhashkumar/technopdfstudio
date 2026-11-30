@@ -12,9 +12,12 @@ from technopdf.pdf.operations import (
     ManagedPdfSession,
     PageRange,
     UnsupportedDocumentError,
+    create_blank_pdf,
     delete_pages,
+    duplicate_pages,
     export_pages,
     extract_pages,
+    insert_blank_page,
     inspect_pdf,
     merge_pdfs,
     reorder_pages,
@@ -100,6 +103,47 @@ def test_merge_preserves_order_sizes_and_source_hashes(fixture_pdf: Path, tmp_pa
     with PdfiumRenderer(out) as renderer:
         assert renderer.info.page_count == 4
         assert renderer.render_page(2, 0.5).startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_insert_blank_uses_neighbor_size_and_preserves_source(fixture_pdf: Path, tmp_path: Path) -> None:
+    before = _digest(fixture_pdf)
+    output = tmp_path / "inserted.pdf"
+    result = insert_blank_page(
+        fixture_pdf, output, 2, approved_read_roots=(tmp_path,), approved_write_roots=(tmp_path,)
+    )
+    reader = PdfReader(output)
+    assert result.page_count == 4
+    assert [text.strip() for text in _texts(output)] == ["FIRST", "", "SECOND", "THIRD"]
+    assert (float(reader.pages[1].mediabox.width), float(reader.pages[1].mediabox.height)) == (600, 400)
+    assert _digest(fixture_pdf) == before
+
+
+@pytest.mark.parametrize("width,height,pages", [(612, 792, 1), (841.89, 595.276, 3), (3, 3, 1)])
+def test_create_blank_pdf_validates_page_boxes(width: float, height: float, pages: int, tmp_path: Path) -> None:
+    output = tmp_path / "blank.pdf"
+    result = create_blank_pdf(output, width, height, pages, approved_write_roots=(tmp_path,))
+    reader = PdfReader(output)
+    assert result.page_count == pages
+    assert len(reader.pages) == pages
+    assert float(reader.pages[0].mediabox.width) == width
+    assert float(reader.pages[0].mediabox.height) == height
+
+
+@pytest.mark.parametrize("width,height,pages", [(2, 792, 1), (612, float("inf"), 1), (612, 792, 0)])
+def test_create_blank_pdf_rejects_invalid_dimensions_and_counts(
+    width: float, height: float, pages: int, tmp_path: Path
+) -> None:
+    with pytest.raises(ValueError):
+        create_blank_pdf(tmp_path / "invalid.pdf", width, height, pages, approved_write_roots=(tmp_path,))
+
+
+def test_duplicate_pages_inserts_requested_pages_in_order(fixture_pdf: Path, tmp_path: Path) -> None:
+    output = tmp_path / "duplicated.pdf"
+    result = duplicate_pages(
+        fixture_pdf, output, [3, 1], 2, approved_read_roots=(tmp_path,), approved_write_roots=(tmp_path,)
+    )
+    assert result.page_count == 5
+    assert [text.strip() for text in _texts(output)] == ["FIRST", "THIRD", "FIRST", "SECOND", "THIRD"]
 
 
 def test_split_ranges_and_individual_pages(fixture_pdf: Path, tmp_path: Path) -> None:

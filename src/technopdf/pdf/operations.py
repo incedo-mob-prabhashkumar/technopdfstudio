@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,7 @@ MAX_PAGES = 100_000
 MAX_MERGE_SOURCES = 100
 MAX_SIGNATURE_TREE_OBJECTS = 100_000
 MAX_WORKING_REVISIONS = 100
+MAX_SESSION_BYTES = 2_147_483_648
 
 
 class UnsupportedDocumentError(DocumentWriteError):
@@ -141,6 +143,9 @@ class ManagedPdfSession:
         self._temporary = TemporaryDirectory(prefix="technopdf-session-", dir=working_root)
         self._workspace = Path(self._temporary.name).resolve(strict=True)
         self._revision = 0
+        self._history_index = 0
+        self._saved_revision = 0
+        self._lock = threading.RLock()
         self._closed = False
         self.current_path = self._workspace / "revision-000.pdf"
         try:
@@ -153,7 +158,22 @@ class ManagedPdfSession:
 
     @property
     def is_modified(self) -> bool:
-        return self._revision > 0
+        with self._lock:
+            return self._history_index != self._saved_revision
+
+    @property
+    def revision(self) -> int:
+        with self._lock:
+            self._ensure_open()
+            return self._revision
+
+    @property
+    def can_undo(self) -> bool:
+        return not self._closed and self._history_index > 0
+
+    @property
+    def can_redo(self) -> bool:
+        return not self._closed and self._history_index + 1 < len(self._revisions)
 
     @property
     def page_count(self) -> int:
@@ -170,26 +190,64 @@ class ManagedPdfSession:
         self,
         operation: Callable[..., OperationResult],
         *args: object,
+        expected_revision: int | None = None,
         **kwargs: object,
     ) -> OperationResult:
         """Apply a unary page operation to a new revision transactionally."""
-        self._ensure_open()
-        if self._revision >= MAX_WORKING_REVISIONS:
-            raise DocumentWriteError("working revision limit reached")
-        next_revision = self._revision + 1
-        destination = self._workspace / f"revision-{next_revision:03}.pdf"
-        result = operation(
-            self.current_path,
-            destination,
-            *args,
-            approved_read_roots=self._read_roots,
-            approved_write_roots=self._write_roots,
-            **kwargs,
-        )
-        self.current_path = result.destination
-        self._revision = next_revision
-        self._revisions.append(result.destination)
-        return result
+        with self._lock:
+            self._ensure_open()
+            self._check_revision(expected_revision)
+            if self._history_index + 1 >= MAX_WORKING_REVISIONS:
+                raise DocumentWriteError("working revision limit reached")
+            next_revision = self._history_index + 1
+            destination = self._workspace / f"revision-{self._revision + 1:03}.pdf"
+            result = operation(
+                self.current_path,
+                destination,
+                *args,
+                approved_read_roots=self._read_roots,
+                approved_write_roots=self._write_roots,
+                **kwargs,
+            )
+            retained_bytes = sum(path.stat().st_size for path in self._revisions[: self._history_index + 1])
+            if retained_bytes + result.destination.stat().st_size > MAX_SESSION_BYTES:
+                result.destination.unlink(missing_ok=True)
+                raise DocumentWriteError("working revision storage limit reached")
+            for stale in self._revisions[next_revision:]:
+                stale.unlink(missing_ok=True)
+            if self._saved_revision >= next_revision:
+                self._saved_revision = -1
+            self._revisions = self._revisions[:next_revision] + [result.destination]
+            self._revision += 1
+            self._history_index = next_revision
+            self.current_path = result.destination
+            return result
+
+    def undo(self, *, expected_revision: int | None = None) -> int:
+        with self._lock:
+            self._ensure_open()
+            self._check_revision(expected_revision)
+            if not self.can_undo:
+                raise DocumentWriteError("nothing to undo")
+            self._history_index -= 1
+            self._revision += 1
+            self.current_path = self._revisions[self._history_index]
+            return self._history_index
+
+    def redo(self, *, expected_revision: int | None = None) -> int:
+        with self._lock:
+            self._ensure_open()
+            self._check_revision(expected_revision)
+            if not self.can_redo:
+                raise DocumentWriteError("nothing to redo")
+            self._history_index += 1
+            self._revision += 1
+            self.current_path = self._revisions[self._history_index]
+            return self._history_index
+
+    def _check_revision(self, expected_revision: int | None) -> None:
+        if expected_revision is not None and expected_revision != self._revision:
+            raise DocumentWriteError("document revision is stale")
 
     def save_as(
         self,
@@ -199,13 +257,15 @@ class ManagedPdfSession:
         overwrite: bool = False,
     ) -> Path:
         """Atomically save the current valid revision to a distinct approved path."""
-        self._ensure_open()
-        roots = (*self._write_roots, *(approved_write_roots or ()))
-        output = _approved_path(destination, roots, must_exist=False)
-        if output == self.source_path:
-            raise DocumentWriteError("Save As destination must differ from the original source")
-        _copy_validated_atomic(self.current_path, output, overwrite=overwrite)
-        return output
+        with self._lock:
+            self._ensure_open()
+            roots = (*self._write_roots, *(approved_write_roots or ()))
+            output = _approved_path(destination, roots, must_exist=False)
+            if output == self.source_path:
+                raise DocumentWriteError("Save As destination must differ from the original source")
+            _copy_validated_atomic(self.current_path, output, overwrite=overwrite)
+            self._saved_revision = self._history_index
+            return output
 
     def close(self) -> None:
         if not self._closed:
@@ -373,6 +433,94 @@ def rotate_pages(
     delta = degrees % 360
     for index in indexes:
         writer.pages[index].rotate(delta)
+    return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
+
+
+def insert_blank_page(
+    source: Path,
+    destination: Path,
+    at: int,
+    width: float | None = None,
+    height: float | None = None,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Insert a blank page before one-based position ``at`` (or append at count + 1)."""
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    if isinstance(at, bool) or not isinstance(at, int) or not 1 <= at <= len(reader.pages) + 1:
+        raise InvalidPageError(f"insertion position must be in 1..{len(reader.pages) + 1}")
+    near = reader.pages[at - 1] if at <= len(reader.pages) else (reader.pages[0] if reader.pages else None)
+    page_width = float(width if width is not None else (near.mediabox.width if near else 612.0))
+    page_height = float(height if height is not None else (near.mediabox.height if near else 792.0))
+    if not (3.0 <= page_width <= 14400.0 and 3.0 <= page_height <= 14400.0):
+        raise ValueError("page width and height must be between 3 and 14400 points")
+    if len(reader.pages) >= 10000:
+        raise DocumentWriteError("document exceeds the configured page limit")
+    writer = _copy_all(reader)
+    writer.insert_blank_page(width=page_width, height=page_height, index=at - 1)
+    _copy_metadata(reader, writer)
+    return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
+
+
+def create_blank_pdf(
+    destination: Path,
+    width: float,
+    height: float,
+    pages: int,
+    *,
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Create a validated blank PDF with explicit point dimensions and page count."""
+    if (
+        isinstance(width, bool)
+        or isinstance(height, bool)
+        or not isinstance(width, (int, float))
+        or not isinstance(height, (int, float))
+        or not 3 <= width <= 14400
+        or not 3 <= height <= 14400
+    ):
+        raise ValueError("page width and height must be between 3 and 14400 points")
+    if isinstance(pages, bool) or not isinstance(pages, int) or not 1 <= pages <= 10000:
+        raise ValueError("page count must be between 1 and 10000")
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=float(width), height=float(height))
+    return _publish(writer, Path(destination), (), approved_write_roots, overwrite)
+
+
+def duplicate_pages(
+    source: Path,
+    destination: Path,
+    page_numbers: Sequence[int],
+    at: int,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Duplicate selected one-based pages, inserting copies at one-based position ``at``."""
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    indexes = _validate_pages(page_numbers, len(reader.pages), allow_duplicates=False)
+    if isinstance(at, bool) or not isinstance(at, int) or not 1 <= at <= len(reader.pages) + 1:
+        raise InvalidPageError(f"insertion position must be in 1..{len(reader.pages) + 1}")
+    if len(reader.pages) + len(indexes) > 10000:
+        raise DocumentWriteError("document exceeds the configured page limit")
+    writer = PdfWriter()
+    insertion = at - 1
+    for index in range(len(reader.pages) + 1):
+        if index == insertion:
+            for selected in indexes:
+                _add_page(writer, reader.pages[selected])
+        if index < len(reader.pages):
+            _add_page(writer, reader.pages[index])
+    _copy_metadata(reader, writer)
     return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
 
 

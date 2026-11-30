@@ -13,9 +13,20 @@ from dataclasses import dataclass, field, replace
 from itertools import count
 from pathlib import Path
 from typing import Protocol, cast
+from uuid import UUID
 
 from PySide6.QtCore import QObject, QRunnable, QSize, QStandardPaths, Qt, QThreadPool, Signal, Slot
-from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QImage, QPixmap
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QDragEnterEvent,
+    QDropEvent,
+    QImage,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QDockWidget,
@@ -37,21 +48,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from technopdf.pdf.export import MAX_EXPORT_DPI, MIN_EXPORT_DPI, ImageFormat, export_page_images
+from technopdf.pdf.creation import MAX_IMAGE_INPUT_BYTES
+from technopdf.pdf.export import MAX_EXPORT_DPI, MIN_EXPORT_DPI, ImageFormat
 from technopdf.pdf.interfaces import PageRenderer
 from technopdf.pdf.models import PdfDocumentInfo
 from technopdf.pdf.operations import (
     ManagedPdfSession,
     OperationResult,
     PageRange,
-    delete_pages,
-    export_pages,
-    merge_pdfs,
-    reorder_pages,
-    rotate_pages,
-    split_pdf,
+    create_blank_pdf,
 )
-from technopdf.pdf.text import TextSearchResult, export_text, find_text
+from technopdf.sessions import DocumentSessionManager
+from technopdf.tools.commands import build_session_executor, execute_desktop_command, execute_desktop_file_command
+from technopdf.tools.registry import ToolResult
 
 
 class DocumentView(Protocol):
@@ -263,6 +272,96 @@ class _OpenDocument:
     thumb_cache: OrderedDict[int, QPixmap] = field(default_factory=OrderedDict)
 
 
+class _PageCanvas(QLabel):
+    """Rendered page surface with normalized clicks and a selection outline."""
+
+    clicked = Signal(float, float)
+    gesture_started = Signal(float, float)
+    gesture_moved = Signal(float, float)
+    gesture_finished = Signal(float, float)
+
+    def __init__(self) -> None:
+        super().__init__("Rendering…")
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMouseTracking(True)
+        self.setMinimumSize(240, 320)
+        self.setStyleSheet("background: #333; color: #eee;")
+        self._selection: tuple[float, float, float, float] | None = None
+
+    def set_selection(self, rect: tuple[float, float, float, float] | None) -> None:
+        self._selection = rect
+        self.update()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        pixmap = self.pixmap()
+        if event.button() == Qt.MouseButton.LeftButton and pixmap is not None and not pixmap.isNull():
+            size = pixmap.deviceIndependentSize()
+            x0 = max(0.0, (self.width() - size.width()) / 2)
+            y0 = max(0.0, (self.height() - size.height()) / 2)
+            x = event.position().x() - x0
+            y = event.position().y() - y0
+            if 0 <= x < size.width() and 0 <= y < size.height():
+                self.clicked.emit(x / size.width(), y / size.height())
+                self.gesture_started.emit(x / size.width(), y / size.height())
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        point = self._normalized_point(event.position().x(), event.position().y())
+        if point is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.gesture_moved.emit(*point)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        point = self._normalized_point(event.position().x(), event.position().y())
+        if point is not None and event.button() == Qt.MouseButton.LeftButton:
+            self.gesture_finished.emit(*point)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _normalized_point(self, x: float, y: float) -> tuple[float, float] | None:
+        pixmap = self.pixmap()
+        if pixmap is None or pixmap.isNull():
+            return None
+        size = pixmap.deviceIndependentSize()
+        x0 = max(0.0, (self.width() - size.width()) / 2)
+        y0 = max(0.0, (self.height() - size.height()) / 2)
+        local_x, local_y = x - x0, y - y0
+        if not (0 <= local_x < size.width() and 0 <= local_y < size.height()):
+            return None
+        return local_x / size.width(), local_y / size.height()
+
+    def paintEvent(self, event: object) -> None:
+        super().paintEvent(event)  # type: ignore[arg-type]
+        pixmap = self.pixmap()
+        if self._selection is None or pixmap is None or pixmap.isNull():
+            return
+        size = pixmap.deviceIndependentSize()
+        x0 = max(0.0, (self.width() - size.width()) / 2)
+        y0 = max(0.0, (self.height() - size.height()) / 2)
+        left, top, right, bottom = self._selection
+        painter = QPainter(self)
+        painter.setPen(QPen(Qt.GlobalColor.yellow, 2))
+        painter.drawRect(
+            round(x0 + left * size.width()),
+            round(y0 + top * size.height()),
+            round((right - left) * size.width()),
+            round((bottom - top) * size.height()),
+        )
+        painter.fillRect(
+            round(x0 + right * size.width() - 4),
+            round(y0 + bottom * size.height() - 4),
+            8,
+            8,
+            Qt.GlobalColor.yellow,
+        )
+        painter.end()
+
+
 class _DocumentPane(QWidget):
     """Per-tab view; only the current page and nearby thumbnails are requested."""
 
@@ -274,10 +373,11 @@ class _DocumentPane(QWidget):
         self.thumbnails.setMaximumWidth(190)
         self.thumbnails.setIconSize(QSize(120, 160))
         self.thumbnails.currentRowChanged.connect(self._thumbnail_selected)
-        self.page_label = QLabel("Rendering…")
-        self.page_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.page_label.setMinimumSize(240, 320)
-        self.page_label.setStyleSheet("background: #333; color: #eee;")
+        self.page_label = _PageCanvas()
+        self.page_label.clicked.connect(self._canvas_clicked)
+        self.page_label.gesture_started.connect(self._canvas_gesture_started)
+        self.page_label.gesture_moved.connect(self._canvas_gesture_moved)
+        self.page_label.gesture_finished.connect(self._canvas_gesture_finished)
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -306,12 +406,26 @@ class _DocumentPane(QWidget):
         if row >= 0:
             self.owner.set_page(row + 1)
 
+    def _canvas_clicked(self, x: float, y: float) -> None:
+        self.owner._handle_canvas_click(self, x, y)
+
+    def _canvas_gesture_started(self, x: float, y: float) -> None:
+        self.owner._handle_canvas_gesture_started(self, x, y)
+
+    def _canvas_gesture_moved(self, x: float, y: float) -> None:
+        self.owner._handle_canvas_gesture_moved(self, x, y)
+
+    def _canvas_gesture_finished(self, x: float, y: float) -> None:
+        self.owner._handle_canvas_gesture_finished(self, x, y)
+
     def _update_indicator(self) -> None:
         self.owner.page_label.setText(f"Page {self.state.page} / {self.state.document.info.page_count}")
         self.owner.page_spin.setValue(self.state.page)
         self.owner.page_spin.setMaximum(max(1, self.state.document.info.page_count))
 
     def show_page(self, page: int) -> None:
+        if self.state.page != page:
+            self.page_label.set_selection(None)
         self.state.page = page
         self._update_indicator()
         self.thumbnails.blockSignals(True)
@@ -346,6 +460,9 @@ class MainWindow(QMainWindow):
         else:
             self._open_factory = open_document
         self._documents: dict[int, _OpenDocument] = {}
+        self._session_manager = DocumentSessionManager()
+        self._session_executor = build_session_executor(self._session_manager)
+        self._session_ids: dict[int, UUID] = {}
         self._panes: dict[int, _DocumentPane] = {}
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)  # PDFium native operations are serialized
@@ -366,6 +483,9 @@ class MainWindow(QMainWindow):
             int, tuple[_OpenDocument | None, str, Callable[[object], None] | None, bool]
         ] = {}
         self._busy_documents: set[int] = set()
+        self._selected_image: tuple[int, int, str, tuple[float, float, float, float]] | None = None
+        self._selected_text: tuple[int, int, str, tuple[float, float, float, float], str] | None = None
+        self._image_gesture: tuple[int, int, str, tuple[float, float, float, float], float, float, str] | None = None
         self.tabs = QTabWidget()
         self.tabs.setTabsClosable(True)
         self.tabs.currentChanged.connect(self._activate_tab)
@@ -459,6 +579,12 @@ class MainWindow(QMainWindow):
 
     def _make_menus(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
+        new_action = QAction("&New Blank PDF…", self)
+        new_action.setShortcut("Ctrl+N")
+        new_action.triggered.connect(self.create_blank_document)
+        file_menu.addAction(new_action)
+        file_menu.addAction("Create PDF from Text…", self.create_text_document)
+        file_menu.addAction("Create PDF from Images…", self.create_image_document)
         open_action = QAction("&Open…", self)
         open_action.setShortcut("Ctrl+O")
         open_action.triggered.connect(self.open_dialog)
@@ -472,6 +598,15 @@ class MainWindow(QMainWindow):
         # QAction.triggered emits a checked bool; do not pass it as the optional state parameter.
         self.save_as_action.triggered.connect(lambda: self.save_as())
         file_menu.addAction(self.save_as_action)
+        edit_menu = self.menuBar().addMenu("&Edit")
+        undo_action = QAction("Undo", self)
+        undo_action.setShortcut("Ctrl+Z")
+        undo_action.triggered.connect(self.undo_document)
+        edit_menu.addAction(undo_action)
+        redo_action = QAction("Redo", self)
+        redo_action.setShortcut("Ctrl+Y")
+        redo_action.triggered.connect(self.redo_document)
+        edit_menu.addAction(redo_action)
         file_menu.addSeparator()
         exit_action = QAction("E&xit", self)
         exit_action.triggered.connect(self.close)
@@ -492,10 +627,279 @@ class MainWindow(QMainWindow):
         self.organize_menu.addAction("Rotate Selected Pages…", self.rotate_selected_pages)
         self.organize_menu.addAction("Delete Selected Pages…", self.delete_selected_pages)
         self.organize_menu.addAction("Reorder Pages…", self.reorder_pages_dialog)
+        self.organize_menu.addAction("Insert Blank Page…", self.insert_blank_page_dialog)
+        self.organize_menu.addAction("Duplicate Selected Pages…", self.duplicate_pages_dialog)
+        self.organize_menu.addAction("Add Text to Current Page…", self.add_text_to_page_dialog)
+        self.organize_menu.addAction("Edit Added Text…", self.edit_added_text_dialog)
+        self.organize_menu.addAction("Inspect Page Content…", self.inspect_page_content_dialog)
+        self.organize_menu.addAction("Add Image to Current Page…", self.add_image_to_page_dialog)
+        self.select_added_image_action = QAction("Select Supported Image by Click", self, checkable=True)
+        self.organize_menu.addAction(self.select_added_image_action)
+        self.select_source_text_action = QAction("Select Text Run by Click", self, checkable=True)
+        self.organize_menu.addAction(self.select_source_text_action)
+        self.organize_menu.addAction("Replace Selected Source Text…", self.replace_selected_source_text)
+        self.organize_menu.addAction("Move/Resize Selected Image…", self.transform_added_image_dialog)
+        self.organize_menu.addAction("Rotate Selected Image…", self.rotate_selected_image_dialog)
+        self.organize_menu.addAction("Replace Selected Image…", self.replace_selected_image_dialog)
+        self.organize_menu.addAction("Delete Selected Image…", self.delete_selected_image)
         self.organize_menu.addSeparator()
         self.organize_menu.addAction("Export Text…", self.export_document_text)
         self.organize_menu.addAction("Export Current Page Image…", self.export_current_image)
         self.organize_menu.addAction("Export Selected Page Images…", self.export_selected_images)
+
+    def _handle_canvas_click(self, pane: _DocumentPane, x_fraction: float, y_fraction: float) -> None:
+        text_selection = self.select_source_text_action.isChecked()
+        if not self.select_added_image_action.isChecked() and not text_selection:
+            return
+        state = pane.state
+        session = self._require_session(state)
+        if session is None:
+            self.select_added_image_action.setChecked(False)
+            return
+        from technopdf.pdf.creation import inspect_page_content
+
+        try:
+            page_info_method = getattr(state.document.renderer, "page_info", None)
+            if page_info_method is None:
+                raise ValueError("page geometry is unavailable for this document")
+            page_info = page_info_method(state.page)
+            if page_info.rotation_degrees % 360:
+                raise ValueError("click selection currently supports pages with zero rotation")
+            inventory = inspect_page_content(session.current_path, state.page)
+            left, bottom, right, top = inventory.crop_box
+            if abs(left) > 1e-6 or abs(bottom) > 1e-6:
+                raise ValueError("click selection currently requires a page origin at (0, 0)")
+            if abs(right - page_info.width_points) > 1e-4 or abs(top - page_info.height_points) > 1e-4:
+                raise ValueError("click selection currently requires crop and displayed page bounds to match")
+            x = x_fraction * page_info.width_points
+            y = (1 - y_fraction) * page_info.height_points
+            matches = [
+                item
+                for item in inventory.objects
+                if item.kind == "image"
+                and item.bounds is not None
+                and item.bounds[0] <= x <= item.bounds[2]
+                and item.bounds[1] <= y <= item.bounds[3]
+            ]
+        except Exception as exc:
+            self.select_added_image_action.setChecked(False)
+            self.statusBar().showMessage(f"Image selection unavailable: {exc}")
+            return
+        self.select_added_image_action.setChecked(False)
+        self.select_source_text_action.setChecked(False)
+        if text_selection:
+            text_matches = [
+                item
+                for item in inventory.objects
+                if item.kind == "text_run"
+                and item.bounds is not None
+                and item.text is not None
+                and item.bounds[0] <= x <= item.bounds[2]
+                and item.bounds[1] <= y <= item.bounds[3]
+            ]
+            self._selected_image = None
+            if not text_matches:
+                self._selected_text = None
+                pane.page_label.set_selection(None)
+                self.statusBar().showMessage("No text run at that point")
+                return
+            selected_text = text_matches[-1]
+            assert selected_text.bounds is not None and selected_text.text is not None
+            self._selected_text = (
+                id(state),
+                state.page,
+                selected_text.handle,
+                selected_text.bounds,
+                selected_text.text,
+            )
+            pane.page_label.set_selection(
+                self._image_bounds_to_canvas(selected_text.bounds, page_info.width_points, page_info.height_points)
+            )
+            self.statusBar().showMessage("Text run selected. Choose Organize > Replace Selected Source Text…")
+            return
+        if not matches:
+            pane.page_label.set_selection(None)
+            self._selected_image = None
+            self._selected_text = None
+            self.statusBar().showMessage("No supported image at that point")
+            return
+        placement = matches[-1]
+        assert placement.bounds is not None
+        self._selected_image = (id(state), state.page, placement.handle, placement.bounds)
+        self._selected_text = None
+        page_width, page_height = page_info.width_points, page_info.height_points
+        rect = (
+            placement.bounds[0] / page_width,
+            1 - placement.bounds[3] / page_height,
+            placement.bounds[2] / page_width,
+            1 - placement.bounds[1] / page_height,
+        )
+        pane.page_label.set_selection(rect)
+        self.statusBar().showMessage("Image selected. Drag it to move; drag its lower-right handle to resize.")
+
+    def _handle_canvas_gesture_started(self, pane: _DocumentPane, x_fraction: float, y_fraction: float) -> None:
+        selected = self._selected_image
+        state = pane.state
+        if selected is None or selected[:2] != (id(state), state.page):
+            self._image_gesture = None
+            return
+        page_info_method = getattr(state.document.renderer, "page_info", None)
+        if page_info_method is None:
+            self._image_gesture = None
+            return
+        page_info = page_info_method(state.page)
+        x, y = x_fraction * page_info.width_points, (1 - y_fraction) * page_info.height_points
+        bounds = selected[3]
+        if not (bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]):
+            self._image_gesture = None
+            return
+        # Drag the displayed lower-right handle to resize; drag the image body to move.
+        handle_x, handle_y = bounds[2] / page_info.width_points, 1 - bounds[1] / page_info.height_points
+        pixmap = pane.page_label.pixmap()
+        if pixmap is None or pixmap.isNull():
+            self._image_gesture = None
+            return
+        display_size = pixmap.deviceIndependentSize()
+        tolerance_x = 12 / display_size.width()
+        tolerance_y = 12 / display_size.height()
+        mode = (
+            "resize"
+            if abs(handle_x - x_fraction) <= tolerance_x and abs(handle_y - y_fraction) <= tolerance_y
+            else "move"
+        )
+        self._image_gesture = (*selected[:3], bounds, x_fraction, y_fraction, mode)
+
+    def _handle_canvas_gesture_moved(self, pane: _DocumentPane, x_fraction: float, y_fraction: float) -> None:
+        gesture = self._image_gesture
+        if gesture is None or gesture[0:2] != (id(pane.state), pane.state.page):
+            return
+        page_info_method = getattr(pane.state.document.renderer, "page_info", None)
+        if page_info_method is None:
+            return
+        page_info = page_info_method(pane.state.page)
+        bounds = self._image_gesture_bounds(
+            gesture, x_fraction, y_fraction, page_info.width_points, page_info.height_points
+        )
+        if bounds is not None:
+            pane.page_label.set_selection(
+                self._image_bounds_to_canvas(bounds, page_info.width_points, page_info.height_points)
+            )
+
+    def _handle_canvas_gesture_finished(self, pane: _DocumentPane, x_fraction: float, y_fraction: float) -> None:
+        gesture = self._image_gesture
+        self._image_gesture = None
+        if gesture is None or gesture[0:2] != (id(pane.state), pane.state.page):
+            return
+        page_info_method = getattr(pane.state.document.renderer, "page_info", None)
+        if page_info_method is None:
+            self._clear_selected_added_image()
+            return
+        page_info = page_info_method(pane.state.page)
+        bounds = self._image_gesture_bounds(
+            gesture, x_fraction, y_fraction, page_info.width_points, page_info.height_points
+        )
+        if bounds is None:
+            self._clear_selected_added_image()
+            self.statusBar().showMessage(
+                "Image gesture refused: resulting geometry must have positive width and height"
+            )
+            return
+        original = gesture[3]
+        if all(abs(left - right) < 0.01 for left, right in zip(bounds, original, strict=True)):
+            return
+        state = pane.state
+        session = self._require_session(state)
+        document_id = self._session_ids.get(id(state))
+        if session is None or document_id is None:
+            return
+        x0, y0, x1, y1 = bounds
+        self._run_operation(
+            "Move/Resize Selected Image",
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="image_transform_selected",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={
+                    "page_number": state.page,
+                    "object_handle": gesture[2],
+                    "x": x0,
+                    "y": y0,
+                    "width": x1 - x0,
+                    "height": y1 - y0,
+                },
+            ),
+            state=state,
+            on_success=lambda _result: self._clear_selected_added_image(),
+            mutates=True,
+        )
+
+    @staticmethod
+    def _image_gesture_bounds(
+        gesture: tuple[int, int, str, tuple[float, float, float, float], float, float, str],
+        x_fraction: float,
+        y_fraction: float,
+        page_width: float,
+        page_height: float,
+    ) -> tuple[float, float, float, float] | None:
+        _, _, _, original, start_x, start_y, mode = gesture
+        if mode == "resize":
+            bounds = (original[0], (1 - y_fraction) * page_height, x_fraction * page_width, original[3])
+        else:
+            dx = (x_fraction - start_x) * page_width
+            dy = (start_y - y_fraction) * page_height
+            bounds = (original[0] + dx, original[1] + dy, original[2] + dx, original[3] + dy)
+        if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+            return None
+        return bounds
+
+    @staticmethod
+    def _image_bounds_to_canvas(
+        bounds: tuple[float, float, float, float], page_width: float, page_height: float
+    ) -> tuple[float, float, float, float]:
+        return bounds[0] / page_width, 1 - bounds[3] / page_height, bounds[2] / page_width, 1 - bounds[1] / page_height
+
+    def _clear_selected_added_image(self) -> None:
+        self._selected_image = None
+        self._selected_text = None
+        for pane in self._panes.values():
+            pane.page_label.set_selection(None)
+
+    def replace_selected_source_text(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        selected = self._selected_text
+        if selected is None or selected[:2] != (id(state), state.page):
+            QMessageBox.information(self, "Select a text run", "Use Organize > Select Text Run by Click first.")
+            return
+        session = self._require_session(state)
+        document_id = self._session_ids.get(id(state))
+        if session is None or document_id is None:
+            return
+        text, accepted = QInputDialog.getText(
+            self,
+            "Replace Source Text",
+            "Replacement (WinAnsi, same character count and measured advance):",
+            QLineEdit.EchoMode.Normal,
+            selected[4],
+        )
+        if not accepted:
+            return
+        self._run_operation(
+            "Replace Source Text",
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="text_replace_source_line",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"page_number": state.page, "object_handle": selected[2], "text": text},
+            ),
+            state=state,
+            on_success=lambda _result: self._clear_selected_added_image(),
+            mutates=True,
+        )
 
     def _make_search_panel(self) -> None:
         self.search_dock = QDockWidget("Text Search", self)
@@ -590,7 +994,12 @@ class MainWindow(QMainWindow):
         if pane is None:
             return
         if modified:
-            state.is_dirty = True
+            state.is_dirty = bool(state.document.session and state.document.session.is_modified)
+            if isinstance(state.document, _RendererDocument) and state.document.session is not None:
+                state.document.renderer.close()
+                from technopdf.pdf.render import PdfiumRenderer
+
+                state.document.renderer = cast(_ManagedRenderer, PdfiumRenderer(state.document.session.current_path))
         state.page = min(state.page, max(1, state.document.info.page_count))
         state.generation = -1
         state.cache.clear()
@@ -613,6 +1022,23 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No,
             )
             == QMessageBox.StandardButton.Yes
+        )
+
+    def _file_command(
+        self,
+        name: str,
+        arguments: dict[str, object],
+        *,
+        read_roots: tuple[Path, ...],
+        write_roots: tuple[Path, ...] = (),
+    ) -> object:
+        """Dispatch a desktop file operation through the shared executor."""
+        return execute_desktop_file_command(
+            self._session_executor,
+            name=name,
+            arguments=arguments,
+            approved_read_roots=read_roots,
+            approved_write_roots=write_roots,
         )
 
     def save_as(self, state: _OpenDocument | None = None, on_saved: Callable[[], None] | None = None) -> None:
@@ -672,16 +1098,16 @@ class MainWindow(QMainWindow):
         write_roots = (destination.parent,)
 
         def open_result(result: object) -> None:
-            self.open_path(cast(OperationResult, result).destination)
+            destination = Path(cast(str, cast(ToolResult, result).content["destination"]))
+            self.open_path(destination)
 
         self._run_operation(
             "Merge PDFs",
-            lambda: merge_pdfs(
-                sources,
-                destination,
-                approved_read_roots=read_roots,
-                approved_write_roots=write_roots,
-                overwrite=overwrite,
+            lambda: self._file_command(
+                "doc_combine",
+                {"sources": sources, "destination": destination, "overwrite": overwrite},
+                read_roots=read_roots,
+                write_roots=write_roots,
             ),
             on_success=open_result,
         )
@@ -713,17 +1139,22 @@ class MainWindow(QMainWindow):
         document = state.document
 
         def report(results: object) -> None:
-            outputs = cast(tuple[object, ...], results)
+            outputs = cast(ToolResult, results).content["outputs"]
             self.statusBar().showMessage(f"Created {len(outputs)} split PDF files in {directory}")
 
         self._run_operation(
             "Split PDF",
-            lambda: split_pdf(
-                document.operation_path,
-                directory,
-                ranges,
-                approved_read_roots=document.approved_read_roots,
-                approved_write_roots=(directory,),
+            lambda: self._file_command(
+                "doc_split",
+                {
+                    "source": document.operation_path,
+                    "output_directory": directory,
+                    "ranges": None
+                    if ranges is None
+                    else tuple({"first_page": item.first_page, "last_page": item.last_page} for item in ranges),
+                },
+                read_roots=document.approved_read_roots,
+                write_roots=(directory,),
             ),
             state=state,
             on_success=report,
@@ -750,17 +1181,21 @@ class MainWindow(QMainWindow):
         document = state.document
 
         def open_result(result: object) -> None:
-            self.open_path(cast(OperationResult, result).destination)
+            destination = Path(cast(str, cast(ToolResult, result).content["destination"]))
+            self.open_path(destination)
 
         self._run_operation(
             "Extract Pages",
-            lambda: export_pages(
-                document.operation_path,
-                destination,
-                pages,
-                approved_read_roots=document.approved_read_roots,
-                approved_write_roots=(destination.parent,),
-                overwrite=overwrite,
+            lambda: self._file_command(
+                "page_extract",
+                {
+                    "source": document.operation_path,
+                    "destination": destination,
+                    "page_numbers": pages,
+                    "overwrite": overwrite,
+                },
+                read_roots=document.approved_read_roots,
+                write_roots=(destination.parent,),
             ),
             state=state,
             on_success=open_result,
@@ -784,9 +1219,19 @@ class MainWindow(QMainWindow):
             return
         if degrees == 0:
             return
+        document_id = self._session_ids.get(id(state))
+        if document_id is None or state.document.session is None:
+            return
+        session = state.document.session
         self._run_operation(
             "Rotate Pages",
-            lambda: state.document.apply(rotate_pages, pages, degrees),
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="page_rotate",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"page_numbers": list(pages), "degrees": degrees},
+            ),
             state=state,
             mutates=True,
         )
@@ -811,9 +1256,19 @@ class MainWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        document_id = self._session_ids.get(id(state))
+        if document_id is None or state.document.session is None:
+            return
+        session = state.document.session
         self._run_operation(
             "Delete Pages",
-            lambda: state.document.apply(delete_pages, pages),
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="page_delete",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"page_numbers": list(pages)},
+            ),
             state=state,
             mutates=True,
         )
@@ -833,9 +1288,19 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid page order", "Reordering must include each page exactly once.")
             return
         order = tuple(page_order)
+        document_id = self._session_ids.get(id(state))
+        if document_id is None or state.document.session is None:
+            return
+        session = state.document.session
         self._run_operation(
             "Reorder Pages",
-            lambda: state.document.apply(reorder_pages, order),
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="page_move",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"page_order": list(order)},
+            ),
             state=state,
             mutates=True,
         )
@@ -860,6 +1325,114 @@ class MainWindow(QMainWindow):
             return
         self.reorder_pages(order)
 
+    def insert_blank_page_dialog(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        pane, state = active
+        if self._require_session(state) is None:
+            return
+        position, accepted = QInputDialog.getInt(
+            self,
+            "Insert Blank Page",
+            f"Insert before page (1–{state.document.info.page_count + 1}):",
+            min(state.page, state.document.info.page_count + 1),
+            1,
+            state.document.info.page_count + 1,
+        )
+        if not accepted:
+            return
+        document_id = self._session_ids.get(id(state))
+        session = state.document.session
+        if document_id is None or session is None:
+            return
+        self._run_operation(
+            "Insert Blank Page",
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="page_insert_blank",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"at": position},
+            ),
+            state=state,
+            mutates=True,
+        )
+
+    def duplicate_pages_dialog(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        if self._require_session(state) is None:
+            return
+        value, accepted = QInputDialog.getText(
+            self,
+            "Duplicate Pages",
+            "Pages to duplicate (comma-separated):",
+            text=",".join(str(page) for page in self._selected_pages(state)),
+        )
+        if not accepted:
+            return
+        try:
+            pages = parse_page_numbers(value)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid page selection", str(exc))
+            return
+        position, accepted = QInputDialog.getInt(
+            self,
+            "Duplicate Pages",
+            f"Insert copies before page (1–{state.document.info.page_count + 1}):",
+            state.page,
+            1,
+            state.document.info.page_count + 1,
+        )
+        if not accepted:
+            return
+        document_id = self._session_ids.get(id(state))
+        session = state.document.session
+        if document_id is None or session is None:
+            return
+        self._run_operation(
+            "Duplicate Pages",
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="page_duplicate",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"page_numbers": list(pages), "at": position},
+            ),
+            state=state,
+            mutates=True,
+        )
+
+    def undo_document(self) -> None:
+        self._move_history(redo=False)
+
+    def redo_document(self) -> None:
+        self._move_history(redo=True)
+
+    def _move_history(self, *, redo: bool) -> None:
+        pane = self._active_pane()
+        if pane is None or pane.state.document.session is None:
+            return
+        session = pane.state.document.session
+        document_id = self._session_ids.get(id(pane.state))
+        if document_id is None:
+            return
+        try:
+            execute_desktop_command(
+                self._session_executor,
+                name="doc_redo" if redo else "doc_undo",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={},
+            )
+        except Exception as exc:
+            self.statusBar().showMessage(str(exc))
+            return
+        self._refresh_document_view(pane.state, modified=True)
+
     def search_document(self) -> None:
         active = self._require_active_document()
         if active is None:
@@ -873,9 +1446,10 @@ class MainWindow(QMainWindow):
         self.search_results.clear()
 
         def show_results(value: object) -> None:
-            for hit in cast(tuple[TextSearchResult, ...], value):
-                page_number = hit.page_number
-                item = QListWidgetItem(f"Page {page_number}: {hit.snippet}")
+            hits = cast(ToolResult, value).content["hits"]
+            for hit in cast(list[dict[str, object]], hits):
+                page_number = cast(int, hit["page_number"])
+                item = QListWidgetItem(f"Page {page_number}: {hit['snippet']}")
                 item.setData(Qt.ItemDataRole.UserRole, page_number)
                 self.search_results.addItem(item)
             if self.search_results.count() == 0:
@@ -883,12 +1457,15 @@ class MainWindow(QMainWindow):
 
         self._run_operation(
             "Search Text",
-            lambda: find_text(
-                document.operation_path,
-                query,
-                approved_read_roots=document.approved_read_roots,
-                case_sensitive=case_sensitive,
-                password=getattr(document, "password", None),
+            lambda: self._file_command(
+                "text_find",
+                {
+                    "source": document.operation_path,
+                    "query": query,
+                    "case_sensitive": case_sensitive,
+                    "password": getattr(document, "password", None),
+                },
+                read_roots=document.approved_read_roots,
             ),
             state=state,
             on_success=show_results,
@@ -914,16 +1491,19 @@ class MainWindow(QMainWindow):
         document = state.document
         self._run_operation(
             "Export Text",
-            lambda: export_text(
-                document.operation_path,
-                destination,
-                approved_read_roots=document.approved_read_roots,
-                approved_write_roots=(destination.parent,),
-                overwrite=overwrite,
-                password=getattr(document, "password", None),
+            lambda: self._file_command(
+                "text_export",
+                {
+                    "source": document.operation_path,
+                    "destination": destination,
+                    "overwrite": overwrite,
+                    "password": getattr(document, "password", None),
+                },
+                read_roots=document.approved_read_roots,
+                write_roots=(destination.parent,),
             ),
             state=state,
-            on_success=lambda result: self.statusBar().showMessage(f"Exported text to {result}"),
+            on_success=lambda result: self.statusBar().showMessage(f"Exported text to {destination}"),
         )
 
     def _export_images(self, pages: tuple[int, ...]) -> None:
@@ -952,19 +1532,22 @@ class MainWindow(QMainWindow):
             return
         self._run_operation(
             "Export Images",
-            lambda: export_page_images(
-                document.operation_path,
-                directory,
-                pages,
-                approved_read_roots=document.approved_read_roots,
-                approved_write_roots=(directory,),
-                image_format=image_format,
-                dpi=dpi,
-                password=password,
+            lambda: self._file_command(
+                "page_export_image",
+                {
+                    "source": document.operation_path,
+                    "output_directory": directory,
+                    "page_numbers": pages,
+                    "image_format": image_format,
+                    "dpi": dpi,
+                    "password": password,
+                },
+                read_roots=document.approved_read_roots,
+                write_roots=(directory,),
             ),
             state=state,
             on_success=lambda results: self.statusBar().showMessage(
-                f"Exported {len(cast(tuple[Path, ...], results))} image(s) to {directory}"
+                f"Exported {len(cast(ToolResult, results).content['outputs'])} image(s) to {directory}"
             ),
         )
 
@@ -983,6 +1566,455 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Open PDF", "", "PDF documents (*.pdf)")
         if path:
             self.open_path(Path(path))
+
+    def create_blank_document(self) -> None:
+        size_name, accepted = QInputDialog.getItem(
+            self, "New Blank PDF", "Page size:", ["Letter", "A4", "Legal", "Custom"], 0, False
+        )
+        if not accepted:
+            return
+        presets = {"Letter": (612.0, 792.0), "A4": (595.276, 841.89), "Legal": (612.0, 1008.0)}
+        if size_name == "Custom":
+            width, accepted = QInputDialog.getDouble(self, "Custom Page Size", "Width in points:", 612, 3, 14400, 2)
+            if not accepted:
+                return
+            height, accepted = QInputDialog.getDouble(self, "Custom Page Size", "Height in points:", 792, 3, 14400, 2)
+            if not accepted:
+                return
+        else:
+            width, height = presets[size_name]
+        orientation, accepted = QInputDialog.getItem(
+            self, "Page Orientation", "Orientation:", ["Portrait", "Landscape"], 0, False
+        )
+        if not accepted:
+            return
+        if orientation == "Landscape":
+            width, height = height, width
+        pages, accepted = QInputDialog.getInt(self, "New Blank PDF", "Number of pages:", 1, 1, 10000)
+        if not accepted:
+            return
+        path_text, _ = QFileDialog.getSaveFileName(self, "Create PDF", "Untitled.pdf", "PDF documents (*.pdf)")
+        if not path_text:
+            return
+        destination = Path(path_text).expanduser().resolve()
+        overwrite = self._overwrite_allowed(destination)
+        if destination.exists() and not overwrite:
+            return
+
+        def created(result: object) -> None:
+            output = cast(OperationResult, result).destination
+            self.open_path(output)
+
+        self._run_operation(
+            "Create Blank PDF",
+            lambda: create_blank_pdf(
+                destination, width, height, pages, approved_write_roots=(destination.parent,), overwrite=overwrite
+            ),
+            on_success=created,
+        )
+
+    def create_text_document(self) -> None:
+        text, accepted = QInputDialog.getMultiLineText(self, "Create PDF from Text", "Text (Windows-1252):")
+        if not accepted:
+            return
+        path_text, _ = QFileDialog.getSaveFileName(self, "Create PDF from Text", "Text.pdf", "PDF documents (*.pdf)")
+        if not path_text:
+            return
+        destination = Path(path_text).expanduser().resolve()
+        overwrite = self._overwrite_allowed(destination)
+        if destination.exists() and not overwrite:
+            return
+        parent = destination.parent
+
+        def created(result: object) -> None:
+            output = Path(cast(ToolResult, result).content["destination"])
+            self.open_path(output)
+
+        self._run_operation(
+            "Create PDF from Text",
+            lambda: execute_desktop_file_command(
+                self._session_executor,
+                name="doc_create_text",
+                arguments={"destination": destination, "text": text, "overwrite": overwrite},
+                approved_read_roots=(parent,),
+                approved_write_roots=(parent,),
+            ),
+            on_success=created,
+        )
+
+    def create_image_document(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Create PDF from Images", "", "PNG/JPEG images (*.png *.jpg *.jpeg)"
+        )
+        if not paths:
+            return
+        path_text, _ = QFileDialog.getSaveFileName(
+            self, "Create PDF from Images", "Images.pdf", "PDF documents (*.pdf)"
+        )
+        if not path_text:
+            return
+        destination = Path(path_text).expanduser().resolve()
+        overwrite = self._overwrite_allowed(destination)
+        if destination.exists() and not overwrite:
+            return
+        image_paths = tuple(Path(value).expanduser().resolve() for value in paths)
+        read_roots = tuple({path.parent for path in image_paths})
+        parent = destination.parent
+
+        def created(result: object) -> None:
+            output = Path(cast(ToolResult, result).content["destination"])
+            self.open_path(output)
+
+        self._run_operation(
+            "Create PDF from Images",
+            lambda: execute_desktop_file_command(
+                self._session_executor,
+                name="doc_create_images",
+                arguments={"image_paths": image_paths, "destination": destination},
+                approved_read_roots=read_roots,
+                approved_write_roots=(parent,),
+            ),
+            on_success=created,
+        )
+
+    def add_text_to_page_dialog(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        if self._require_session(state) is None:
+            return
+        document_id = self._session_ids.get(id(state))
+        session = state.document.session
+        if document_id is None or session is None:
+            return
+        text, accepted = QInputDialog.getMultiLineText(self, "Add Text to Page", "Text (Windows-1252):")
+        if not accepted or not text:
+            return
+        x, accepted = QInputDialog.getDouble(self, "Text Position", "X from left (points):", 72, 0, 14400, 1)
+        if not accepted:
+            return
+        y, accepted = QInputDialog.getDouble(self, "Text Position", "Y from bottom (points):", 720, 0, 14400, 1)
+        if not accepted:
+            return
+        size, accepted = QInputDialog.getDouble(self, "Text Style", "Helvetica font size (points):", 12, 1, 200, 1)
+        if not accepted:
+            return
+        self._run_operation(
+            "Add Text",
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="text_add",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"page_number": state.page, "text": text, "x": x, "y": y, "font_size": size},
+            ),
+            state=state,
+            mutates=True,
+        )
+
+    def edit_added_text_dialog(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        session = self._require_session(state)
+        document_id = self._session_ids.get(id(state))
+        if session is None or document_id is None:
+            return
+        from technopdf.pdf.creation import list_added_text
+
+        try:
+            blocks = list_added_text(session.current_path, state.page)
+        except Exception as exc:
+            QMessageBox.warning(self, "Text selection unavailable", str(exc))
+            return
+        if not blocks:
+            QMessageBox.information(
+                self,
+                "No editable added text",
+                "This page has no text block created by TechnoPDF that can be edited safely.",
+            )
+            return
+        labels = [f"{identifier[:8]} — {text[:80]}" for identifier, text in blocks]
+        selected, accepted = QInputDialog.getItem(self, "Select Added Text", "Text block:", labels, 0, False)
+        if not accepted:
+            return
+        text_id = blocks[labels.index(selected)][0]
+        initial = next(text for identifier, text in blocks if identifier == text_id)
+        text, accepted = QInputDialog.getMultiLineText(self, "Edit Added Text", "Text (Windows-1252):", initial)
+        if not accepted or not text:
+            return
+        self._run_operation(
+            "Edit Added Text",
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="text_edit_added",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"page_number": state.page, "text_id": text_id, "text": text},
+            ),
+            state=state,
+            mutates=True,
+        )
+
+    def inspect_page_content_dialog(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        session = self._require_session(state)
+        if session is None:
+            return
+        from technopdf.pdf.creation import inspect_page_content
+
+        try:
+            inventory = inspect_page_content(session.current_path, state.page)
+        except Exception as exc:
+            QMessageBox.warning(self, "Page content unavailable", str(exc))
+            return
+        rows = [
+            f"{item.kind}: {item.text or item.resource_name or '(unnamed)'}"
+            + (f" — {item.bounds!r} pt" if item.bounds is not None else " — geometry unavailable")
+            + f"\n  Handle: {item.handle}; {item.limitation}"
+            for item in inventory.objects
+        ]
+        summary = (
+            f"Page {inventory.page_number}; revision {inventory.revision_fingerprint[:16]}…; "
+            f"rotation {inventory.rotation_degrees}°; {len(inventory.objects)} observed object(s).\n\n"
+            "Coordinates are unrotated PDF user space. Text bounds are approximate. This inventory is read-only.\n\n"
+            + ("\n\n".join(rows) if rows else "No supported text runs or image draws were found.")
+        )
+        QMessageBox.information(self, "Page Content Inventory", summary)
+
+    def add_image_to_page_dialog(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        if self._require_session(state) is None:
+            return
+        document_id = self._session_ids.get(id(state))
+        session = state.document.session
+        if document_id is None or session is None:
+            return
+        path_text, _ = QFileDialog.getOpenFileName(
+            self, "Add Image to Current Page", "", "PNG/JPEG images (*.png *.jpg *.jpeg)"
+        )
+        if not path_text:
+            return
+        image_path = Path(path_text)
+        if not image_path.is_file() or image_path.stat().st_size > MAX_IMAGE_INPUT_BYTES:
+            QMessageBox.warning(self, "Image not supported", "Select a PNG/JPEG file smaller than 64 MiB.")
+            return
+        x, accepted = QInputDialog.getDouble(self, "Image Position", "X from left (points):", 72, 0, 14400, 1)
+        if not accepted:
+            return
+        y, accepted = QInputDialog.getDouble(self, "Image Position", "Y from bottom (points):", 72, 0, 14400, 1)
+        if not accepted:
+            return
+        width, accepted = QInputDialog.getDouble(
+            self, "Image Size", "Width (points; height keeps image ratio):", 144, 1, 14400, 1
+        )
+        if not accepted:
+            return
+
+        def add_image() -> ToolResult:
+            image_data = image_path.read_bytes()
+            return execute_desktop_command(
+                self._session_executor,
+                name="image_add",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"page_number": state.page, "image_data": image_data, "x": x, "y": y, "width": width},
+            )
+
+        self._run_operation("Add Image", add_image, state=state, mutates=True)
+
+    def transform_added_image_dialog(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        session = self._require_session(state)
+        if session is None:
+            return
+        document_id = self._session_ids.get(id(state))
+        if document_id is None:
+            return
+        from technopdf.pdf.creation import inspect_page_content
+
+        try:
+            inventory = inspect_page_content(session.current_path, state.page)
+            placements = [item for item in inventory.objects if item.kind == "image" and item.bounds is not None]
+        except Exception as exc:
+            QMessageBox.warning(self, "Image selection unavailable", str(exc))
+            return
+        if not placements:
+            QMessageBox.information(self, "No selectable image", "This page has no image draw with supported geometry.")
+            return
+        selected = self._selected_image
+        if selected is not None and selected[:2] == (id(state), state.page):
+            item_handle = selected[2]
+        else:
+            labels = [f"{item.resource_name or 'Image'} — {item.bounds!r}" for item in placements]
+            label, accepted = QInputDialog.getItem(self, "Select Image", "Image draw:", labels, 0, False)
+            if not accepted:
+                return
+            item_handle = placements[labels.index(label)].handle
+        placement = next(item for item in placements if item.handle == item_handle)
+        assert placement.bounds is not None
+        position: list[float] = []
+        for label, initial in (
+            ("X from left (points):", placement.bounds[0]),
+            ("Y from bottom (points):", placement.bounds[1]),
+            ("Width (points):", placement.bounds[2] - placement.bounds[0]),
+            ("Height (points):", placement.bounds[3] - placement.bounds[1]),
+        ):
+            value, accepted = QInputDialog.getDouble(self, "Move/Resize Selected Image", label, initial, 0, 14400, 1)
+            if not accepted:
+                return
+            position.append(value)
+        x, y, width, height = position
+        self._run_operation(
+            "Move/Resize Selected Image",
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="image_transform_selected",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={
+                    "page_number": state.page,
+                    "object_handle": item_handle,
+                    "x": x,
+                    "y": y,
+                    "width": width,
+                    "height": height,
+                },
+            ),
+            state=state,
+            on_success=lambda _result: self._clear_selected_added_image(),
+            mutates=True,
+        )
+
+    def delete_selected_image(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        selected = self._selected_image
+        if selected is None or selected[:2] != (id(state), state.page):
+            QMessageBox.information(self, "Select an image", "Use Organize > Select Supported Image by Click first.")
+            return
+        session = self._require_session(state)
+        if session is None:
+            return
+        document_id = self._session_ids.get(id(state))
+        if document_id is None:
+            return
+        if (
+            QMessageBox.question(
+                self,
+                "Delete Selected Image",
+                "Delete this supported image draw from the current page?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self._run_operation(
+            "Delete Selected Image",
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="image_delete_selected",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"page_number": state.page, "object_handle": selected[2]},
+            ),
+            state=state,
+            on_success=lambda _result: self._clear_selected_added_image(),
+            mutates=True,
+        )
+
+    def rotate_selected_image_dialog(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        selected = self._selected_image
+        if selected is None or selected[:2] != (id(state), state.page):
+            QMessageBox.information(self, "Select an image", "Use Organize > Select Supported Image by Click first.")
+            return
+        session = self._require_session(state)
+        document_id = self._session_ids.get(id(state))
+        if session is None or document_id is None:
+            return
+        degrees, accepted = QInputDialog.getDouble(
+            self,
+            "Rotate Selected Image",
+            "Clockwise degrees (from -360 to 360):",
+            90,
+            -360,
+            360,
+            1,
+        )
+        if not accepted:
+            return
+        self._run_operation(
+            "Rotate Selected Image",
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="image_rotate_selected",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"page_number": state.page, "object_handle": selected[2], "degrees": degrees},
+            ),
+            state=state,
+            on_success=lambda _result: self._clear_selected_added_image(),
+            mutates=True,
+        )
+
+    def replace_selected_image_dialog(self) -> None:
+        active = self._require_active_document()
+        if active is None:
+            return
+        _pane, state = active
+        selected = self._selected_image
+        if selected is None or selected[:2] != (id(state), state.page):
+            QMessageBox.information(self, "Select an image", "Use Organize > Select Supported Image by Click first.")
+            return
+        session = self._require_session(state)
+        document_id = self._session_ids.get(id(state))
+        if session is None or document_id is None:
+            return
+        path_text, _ = QFileDialog.getOpenFileName(
+            self, "Replace Selected Image", "", "PNG/JPEG images (*.png *.jpg *.jpeg)"
+        )
+        if not path_text:
+            return
+        image_path = Path(path_text)
+        try:
+            if not image_path.is_file() or image_path.stat().st_size > MAX_IMAGE_INPUT_BYTES:
+                QMessageBox.warning(self, "Image not supported", "Select a PNG/JPEG file smaller than 64 MiB.")
+                return
+            image_data = image_path.read_bytes()
+        except OSError as exc:
+            QMessageBox.warning(self, "Image unavailable", f"The selected image could not be read: {exc}")
+            return
+        self._run_operation(
+            "Replace Selected Image",
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name="image_replace_selected",
+                document_id=document_id,
+                revision=session.revision,
+                arguments={"page_number": state.page, "object_handle": selected[2], "image_data": image_data},
+            ),
+            state=state,
+            on_success=lambda _result: self._clear_selected_added_image(),
+            mutates=True,
+        )
 
     def open_path(self, path: Path) -> None:
         resolved = path.resolve()
@@ -1058,6 +2090,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Could not open PDF", "PDF backend returned an invalid document session")
             return
         state = _OpenDocument(document=cast(DocumentView, document))
+        session = getattr(state.document, "session", None)
+        if session is not None:
+            self._session_ids[id(state)] = self._session_manager.attach(session)
         pane = _DocumentPane(self, state)
         self._documents[id(pane)] = state
         self._panes[id(pane)] = pane
@@ -1208,6 +2243,11 @@ class MainWindow(QMainWindow):
                 if candidate is state:
                     self._pending.pop(request, None)
                     self._jobs.pop(request, None)
+            document_id = self._session_ids.pop(id(state), None)
+            if document_id is not None:
+                self._session_manager.close(document_id)
+                if isinstance(state.document, _RendererDocument):
+                    state.document.session = None
             state.document.close()
         self.tabs.removeTab(index)
         if pane is not None:
