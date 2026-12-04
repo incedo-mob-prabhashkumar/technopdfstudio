@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: technopdfstudio-api
+    runtime: python
+    plan: free
+    buildCommand: pip install uv && uv sync --frozen --extra web --no-dev
+    startCommand: uv run technopdf-local-api --remote
+    healthCheckPath: /healthz
+    envVars:
+      - key: TECHNOPDF_API_TOKEN
+        generateValue: true
+      - key: TECHNOPDF_API_HOST
+        value: technopdfstudio-api.onrender.com
+      - key: TECHNOPDF_ALLOWED_ORIGINS
+        value: https://technopdfstudio-preview.onrender.com

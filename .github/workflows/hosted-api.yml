@@ -1,0 +1,19 @@
+name: Hosted API validation
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/technopdf/api/**'
+      - 'tests/test_hosted_api.py'
+      - '.github/workflows/hosted-api.yml'
+jobs:
+  hosted:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install uv
+      - run: uv sync --frozen --extra web
+      - run: uv run pytest tests/test_api.py tests/test_hosted_api.py -q

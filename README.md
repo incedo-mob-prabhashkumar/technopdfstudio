@@ -55,4 +55,6 @@ Report each command's real result. A production web build does not establish ful
 - [docs/CODEX_EVIDENCE_PACK.md](docs/CODEX_EVIDENCE_PACK.md) — lifecycle evidence, model-use limits and supplied scoring rubric.
 - `.agents/skills/web-feature-parity/SKILL.md` — workflow for source-guided web parity work.
 
+An authenticated hosted API deployment is being validated separately; see [Render configuration and limits](docs/RENDER_API_DEPLOYMENT.md). Its gateway uses a separate bounded PDF worker. Local mode remains token-free.
+
 Deep Agents, BYOK, and MCP remain suspended during core editor delivery.

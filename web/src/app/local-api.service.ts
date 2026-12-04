@@ -1,6 +1,7 @@
 import { HttpClient, HttpHeaders, HttpParams } from '@angular/common/http';
 import { inject, Injectable } from '@angular/core';
 import { firstValueFrom } from 'rxjs';
+import { HOSTED_API_BASE_URL } from './deployment-config';
 
 export interface ApiDocumentSummary {
   document_id: string;
@@ -290,11 +291,13 @@ export class LocalApiService {
     try {
       parsed = new URL(baseUrl);
     } catch {
-      throw new Error('Enter a valid loopback API URL.');
+      throw new Error('Enter a valid API URL.');
     }
     const host = parsed.hostname.toLowerCase();
+    const isHostedApi = parsed.origin === HOSTED_API_BASE_URL;
+    const isLoopbackApi = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(host);
     if (
-      !['localhost', '127.0.0.1', '[::1]', '::1'].includes(host) ||
+      (!isLoopbackApi && !isHostedApi) ||
       !['http:', 'https:'].includes(parsed.protocol) ||
       !['', '/'].includes(parsed.pathname) ||
       parsed.search ||
@@ -302,7 +305,7 @@ export class LocalApiService {
       parsed.username ||
       parsed.password
     ) {
-      throw new Error('The browser edition only connects to a loopback API URL.');
+      throw new Error('The browser edition only connects to the local API or the configured TechnoPDF hosted API.');
     }
     return `${parsed.origin}${path}`;
   }
@@ -316,5 +319,5 @@ export function apiErrorMessage(error: unknown): string {
   if (error instanceof Error && error.message) {
     return error.message;
   }
-  return 'The local API request failed. Check that the local API is running.';
+  return 'The TechnoPDF API request failed. Check the API connection and access token.';
 }

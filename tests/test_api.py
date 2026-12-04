@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from io import BytesIO
 from pathlib import Path
 from uuid import UUID
@@ -10,6 +11,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
+import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
@@ -94,6 +96,47 @@ def test_api_local_browser_mode_needs_loopback_origin_but_no_token(tmp_path: Pat
             ).status_code
             == 403
         )
+
+
+def test_api_remote_mode_requires_secret_exact_origin_and_public_host(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="requires TECHNOPDF_API_TOKEN"):
+        create_app(remote_mode=True, public_host="api.example", allowed_origins=["https://studio.example"])
+    with pytest.raises(ValueError, match="exact HTTPS origins"):
+        create_app(
+            token=TOKEN,
+            remote_mode=True,
+            public_host="api.example",
+            allowed_origins=["http://studio.example"],
+        )
+
+    app = create_app(
+        token=TOKEN,
+        remote_mode=True,
+        public_host="api.example",
+        allowed_origins=["https://studio.example"],
+        storage_directory=tmp_path,
+    )
+    headers = {**HEADERS, "Host": "api.example", "Origin": "https://studio.example"}
+
+    async def exercise_remote_requests() -> None:
+        transport = httpx.ASGITransport(app=app, client=("10.0.0.8", 12345))
+        async with httpx.AsyncClient(transport=transport, base_url="https://api.example") as remote:
+            unauthorized = await remote.get("/api/v1/tools", headers={"Host": "api.example"})
+            assert unauthorized.status_code == 401
+            allowed = await remote.get("/api/v1/tools", headers=headers)
+            assert allowed.status_code == 200, allowed.text
+            assert allowed.headers.get("access-control-allow-origin") == "https://studio.example"
+
+            wrong_host = await remote.get("/api/v1/tools", headers={**headers, "Host": "attacker.example"})
+            assert wrong_host.status_code == 403
+            wrong_origin = await remote.get("/api/v1/tools", headers={**headers, "Origin": "https://attacker.example"})
+            assert wrong_origin.status_code == 403
+            missing_token = await remote.get(
+                "/api/v1/tools", headers={"Host": "api.example", "Origin": "https://studio.example"}
+            )
+            assert missing_token.status_code == 401
+
+    asyncio.run(exercise_remote_requests())
 
 
 def test_api_upload_rejects_wrong_media_type_and_oversize_declaration(tmp_path: Path) -> None:

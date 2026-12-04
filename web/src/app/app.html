@@ -70,11 +70,20 @@
 
   <div class="connection-bar">
     <span class="connection-dot" [class.online]="connected()"></span>
-    <span>{{ connected() ? message() : 'Local API disconnected' }}</span>
+    <span>{{ connected() ? message() : (hostedStudio ? 'Hosted API disconnected' : 'Local API disconnected') }}</span>
     @if (!connected()) {
-      <input aria-label="Loopback API URL" [ngModel]="baseUrl()" (ngModelChange)="baseUrl.set($event)">
+      @if (hostedStudio) {
+        <input aria-label="Hosted API URL" [ngModel]="baseUrl()" readonly>
+        <input aria-label="Hosted API access token" type="password" autocomplete="off" [ngModel]="token()" (ngModelChange)="token.set($event)" placeholder="Render API token">
+      } @else {
+        <input aria-label="Loopback API URL" [ngModel]="baseUrl()" (ngModelChange)="baseUrl.set($event)">
+      }
       <button class="connect-button" [disabled]="busy()" (click)="connect()">Connect</button>
-      <small class="connection-help">Start TechnoPDF’s local API from the project folder; no token is needed for loopback browser use.</small>
+      @if (hostedStudio) {
+        <small class="connection-help">Enter the API token from your Render service. PDFs are sent to Render only when you approve an upload.</small>
+      } @else {
+        <small class="connection-help">Start TechnoPDF’s local API from the project folder; no token is needed for loopback browser use.</small>
+      }
     }
   </div>
 

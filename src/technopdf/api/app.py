@@ -7,7 +7,7 @@ import secrets
 import shutil
 import tempfile
 import zipfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -146,20 +146,50 @@ class ExportDocumentRequest(BaseModel):
 def create_app(
     *,
     token: str | None = None,
+    remote_mode: bool = False,
+    allowed_origins: Sequence[str] = (),
+    public_host: str | None = None,
     sessions: DocumentSessionManager | None = None,
     executor: ToolExecutor | None = None,
     storage_directory: Path | None = None,
 ) -> FastAPI:
-    """Create an opt-in loopback API; the native desktop never starts it.
+    """Create the optional local API or an explicitly configured hosted API.
 
-    The default mode relies on loopback binding and a required loopback Origin.
-    Supplying a token enables bearer authentication as an additional control.
-    This adapter is not a self-hosted or remotely deployable service.
+    Remote mode requires a bearer secret, one exact HTTPS browser origin, and
+    the expected public API hostname. It is intended for a single-owner demo
+    service, not an unauthenticated public or multi-tenant API.
     """
     if token is not None and len(token) < 32:
         raise ValueError("the local API token must contain at least 32 characters")
+    normalized_origins = tuple(dict.fromkeys(value.strip().rstrip("/") for value in allowed_origins if value.strip()))
+    normalized_host = public_host.strip().lower() if public_host else None
+    if remote_mode:
+        if token is None:
+            raise ValueError("remote mode requires TECHNOPDF_API_TOKEN")
+        if not normalized_host or "." not in normalized_host or "/" in normalized_host or ":" in normalized_host:
+            raise ValueError("remote mode requires TECHNOPDF_API_HOST as a hostname")
+        if not normalized_origins:
+            raise ValueError("remote mode requires at least one allowed HTTPS browser origin")
+        for value in normalized_origins:
+            parsed_origin = urlsplit(value)
+            if (
+                parsed_origin.scheme != "https"
+                or not parsed_origin.hostname
+                or parsed_origin.path
+                or parsed_origin.query
+                or parsed_origin.fragment
+                or parsed_origin.username
+                or parsed_origin.password
+            ):
+                raise ValueError("remote browser origins must be exact HTTPS origins without a path")
     manager = sessions or DocumentSessionManager()
     dispatcher = executor or build_session_executor(manager)
+    max_upload_bytes = 20 * 1024 * 1024 if remote_mode else MAX_UPLOAD_BYTES
+    max_api_pages = 500 if remote_mode else MAX_API_PAGES
+    max_api_sessions = 2 if remote_mode else MAX_API_SESSIONS
+    max_api_export_bytes = 32 * 1024 * 1024 if remote_mode else MAX_API_EXPORT_BYTES
+    max_api_image_files = min(10, MAX_API_IMAGE_FILES) if remote_mode else MAX_API_IMAGE_FILES
+    max_image_input_bytes = min(MAX_IMAGE_INPUT_BYTES, max_upload_bytes)
     temp_context: tempfile.TemporaryDirectory[str] | None = None
     if storage_directory is None:
         temp_context = tempfile.TemporaryDirectory(prefix="technopdf-api-")
@@ -174,7 +204,7 @@ def create_app(
 
     def reserve_session_slot() -> None:
         nonlocal reserved_slots
-        if len(owners) + reserved_slots >= MAX_API_SESSIONS:
+        if len(owners) + reserved_slots >= max_api_sessions:
             raise HTTPException(status_code=429, detail={"code": "session_limit_reached"})
         reserved_slots += 1
 
@@ -194,7 +224,7 @@ def create_app(
                 temp_context.cleanup()
 
     app = FastAPI(
-        title="TechnoPDF local API",
+        title="TechnoPDF API" if remote_mode else "TechnoPDF local API",
         version="1",
         lifespan=lifespan,
         openapi_url=None,
@@ -204,14 +234,24 @@ def create_app(
     app.state.sessions = manager
     app.state.executor = dispatcher
     app.state.storage_directory = root
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origin_regex=r"https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?",
-        allow_credentials=False,
-        allow_methods=["GET", "POST", "DELETE"],
-        allow_headers=["Authorization", "Content-Type"],
-        expose_headers=["Content-Disposition"],
-    )
+    if remote_mode:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(normalized_origins),
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "DELETE"],
+            allow_headers=["Authorization", "Content-Type"],
+            expose_headers=["Content-Disposition"],
+        )
+    else:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origin_regex=r"https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?",
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "DELETE"],
+            allow_headers=["Authorization", "Content-Type"],
+            expose_headers=["Content-Disposition"],
+        )
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException) -> JSONResponse:
@@ -272,20 +312,27 @@ def create_app(
         if (
             credentials is None
             or credentials.scheme.lower() != "bearer"
-            or not hmac.compare_digest(credentials.credentials, token)
+            or not hmac.compare_digest(credentials.credentials.encode(), token.encode())
         ):
             raise HTTPException(
                 status_code=401,
                 detail={"code": "unauthorized"},
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        return "local-browser"
+        return "hosted-owner" if remote_mode else "local-browser"
 
     async def check_origin(
         request: Request,
         host: Annotated[str | None, Header()] = None,
         origin: Annotated[str | None, Header()] = None,
     ) -> None:
+        if remote_mode:
+            parsed_host = urlsplit(f"//{host or ''}").hostname
+            if parsed_host is None or parsed_host.lower() != normalized_host:
+                raise HTTPException(status_code=403, detail={"code": "host_rejected"})
+            if origin is not None and origin.rstrip("/") not in normalized_origins:
+                raise HTTPException(status_code=403, detail={"code": "origin_rejected"})
+            return
         client_host = request.client.host if request.client is not None else None
         if not client_host or not _is_loopback_host(client_host):
             raise HTTPException(status_code=403, detail={"code": "client_rejected"})
@@ -319,7 +366,7 @@ def create_app(
         content_length = request.headers.get("content-length")
         if content_length is not None:
             try:
-                if int(content_length) > MAX_UPLOAD_BYTES:
+                if int(content_length) > max_upload_bytes:
                     raise HTTPException(status_code=413, detail={"code": "upload_too_large"})
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail={"code": "invalid_content_length"}) from exc
@@ -333,7 +380,7 @@ def create_app(
                 with source.open("xb") as output:
                     async for chunk in request.stream():
                         total += len(chunk)
-                        if total > MAX_UPLOAD_BYTES:
+                        if total > max_upload_bytes:
                             raise HTTPException(status_code=413, detail={"code": "upload_too_large"})
                         output.write(chunk)
                 if total == 0:
@@ -344,7 +391,7 @@ def create_app(
                     approved_write_roots=(root,),
                     working_directory=root,
                 )
-                if manager.get(document_id).page_count > MAX_API_PAGES:
+                if manager.get(document_id).page_count > max_api_pages:
                     manager.close(document_id)
                     raise HTTPException(status_code=413, detail={"code": "document_too_many_pages"})
             except HTTPException:
@@ -428,12 +475,12 @@ def create_app(
         content_length = request.headers.get("content-length")
         if content_length is not None:
             try:
-                if int(content_length) > MAX_UPLOAD_BYTES:
+                if int(content_length) > max_upload_bytes:
                     raise HTTPException(status_code=413, detail={"code": "upload_too_large"})
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail={"code": "invalid_content_length"}) from exc
         try:
-            form = await request.form(max_files=MAX_API_IMAGE_FILES, max_fields=8, max_part_size=16 * 1024)
+            form = await request.form(max_files=max_api_image_files, max_fields=8, max_part_size=16 * 1024)
         except Exception as exc:
             raise HTTPException(status_code=400, detail={"code": "invalid_multipart_upload"}) from exc
         allowed_fields = {"images", "approved", "dpi", "page_size", "orientation", "margin", "scale_to_fit"}
@@ -442,7 +489,7 @@ def create_app(
         if form.get("approved") != "true":
             raise HTTPException(status_code=409, detail={"code": "confirmation_required"})
         files = form.getlist("images")
-        if not files or len(files) > min(MAX_API_IMAGE_FILES, MAX_IMAGE_COUNT):
+        if not files or len(files) > min(max_api_image_files, MAX_IMAGE_COUNT):
             raise HTTPException(status_code=422, detail={"code": "invalid_image_count"})
         input_directory: Path | None = None
         destination = root / f"{secrets.token_hex(16)}-images.pdf"
@@ -454,11 +501,11 @@ def create_app(
             for upload in files:
                 if not isinstance(upload, StarletteUploadFile):
                     raise HTTPException(status_code=422, detail={"code": "invalid_image_file"})
-                image_data = await upload.read(MAX_IMAGE_INPUT_BYTES + 1)
-                if not image_data or len(image_data) > MAX_IMAGE_INPUT_BYTES:
+                image_data = await upload.read(max_image_input_bytes + 1)
+                if not image_data or len(image_data) > max_image_input_bytes:
                     raise HTTPException(status_code=413, detail={"code": "image_input_too_large"})
                 total_bytes += len(image_data)
-                if total_bytes > MAX_IMAGE_BATCH_BYTES:
+                if total_bytes > min(MAX_IMAGE_BATCH_BYTES, max_upload_bytes):
                     raise HTTPException(status_code=413, detail={"code": "image_batch_too_large"})
                 if image_data.startswith(b"%PDF-"):
                     raise HTTPException(status_code=415, detail={"code": "unsupported_raster_format"})
@@ -519,7 +566,7 @@ def create_app(
                 approved_write_roots=(root,),
                 working_directory=root,
             )
-            if manager.get(opened_id).page_count > MAX_API_PAGES:
+            if manager.get(opened_id).page_count > max_api_pages:
                 manager.close(opened_id)
                 opened_id = None
                 raise HTTPException(status_code=413, detail={"code": "document_too_many_pages"})
@@ -580,7 +627,7 @@ def create_app(
                 raise HTTPException(status_code=409, detail={"code": "revision_conflict"})
             source_paths.append(session.current_path)
             source_page_count += session.page_count
-        if source_page_count > MAX_API_PAGES:
+        if source_page_count > max_api_pages:
             raise HTTPException(status_code=413, detail={"code": "document_too_many_pages"})
         reserve_session_slot()
         destination = root / f"{secrets.token_hex(16)}-merged.pdf"
@@ -704,7 +751,7 @@ def create_app(
         if any(item.last_page > session.page_count or item.first_page > item.last_page for item in body.ranges):
             raise HTTPException(status_code=422, detail={"code": "invalid_page_ranges"})
         output_count = len(body.ranges)
-        if len(owners) + reserved_slots + output_count > MAX_API_SESSIONS:
+        if len(owners) + reserved_slots + output_count > max_api_sessions:
             raise HTTPException(status_code=429, detail={"code": "session_limit_reached"})
         reserved_slots += output_count
         destination = root / f"{secrets.token_hex(16)}-split"
@@ -823,7 +870,7 @@ def create_app(
             )
             dispatcher.execute("text_export", arguments, policy=policy, approval_token=approval.token)
             content = destination.read_bytes()
-            if len(content) > MAX_API_EXPORT_BYTES:
+            if len(content) > max_api_export_bytes:
                 raise HTTPException(status_code=413, detail={"code": "export_too_large"})
             return StreamingResponse(
                 iter((content,)),
@@ -881,10 +928,10 @@ def create_app(
                 for item in result.content["outputs"]:
                     image_path = Path(item)
                     total_bytes += image_path.stat().st_size
-                    if total_bytes > MAX_API_EXPORT_BYTES:
+                    if total_bytes > max_api_export_bytes:
                         raise HTTPException(status_code=413, detail={"code": "export_too_large"})
                     zipped.write(image_path, arcname=image_path.name)
-            if archive.tell() > MAX_API_EXPORT_BYTES:
+            if archive.tell() > max_api_export_bytes:
                 raise HTTPException(status_code=413, detail={"code": "export_too_large"})
             return StreamingResponse(
                 iter((archive.getvalue(),)),
@@ -1006,14 +1053,14 @@ def create_app(
         content_length = request.headers.get("content-length")
         if content_length is not None:
             try:
-                if int(content_length) > MAX_IMAGE_INPUT_BYTES:
+                if int(content_length) > max_image_input_bytes:
                     raise HTTPException(status_code=413, detail={"code": "image_too_large"})
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail={"code": "invalid_content_length"}) from exc
         image_data = bytearray()
         async for chunk in request.stream():
             image_data.extend(chunk)
-            if len(image_data) > MAX_IMAGE_INPUT_BYTES:
+            if len(image_data) > max_image_input_bytes:
                 raise HTTPException(status_code=413, detail={"code": "image_too_large"})
         if not image_data:
             raise HTTPException(status_code=422, detail={"code": "empty_image"})
@@ -1059,7 +1106,7 @@ def create_app(
             raise HTTPException(status_code=422, detail={"code": "image_add_failed"}) from exc
         return {"result": result.content, **_document_summary(document_id, session)}
 
-    @app.get("/api/v1/tools", dependencies=[Depends(check_origin)])
+    @app.get("/api/v1/tools", dependencies=[Depends(check_origin), Depends(authenticate)])
     async def tools_list(_caller: Annotated[str, Depends(authenticate)]) -> dict[str, Any]:
         return {
             "tools": [

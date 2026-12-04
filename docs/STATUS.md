@@ -621,3 +621,13 @@ Focused engine tests pass (**2 passed**) for serialized annotation fields and no
 ### Documentation handoff — 2026-12-04
 
 Updated README local web startup, token-free loopback mode, API restart guidance and explicit partial-parity boundary. Added browser workflow requirements to `AGENTS.md`, extended the feature-audit skill, and added a focused web parity skill. Added `docs/CODEX_EVIDENCE_PACK.md` to summarize lifecycle stages and available evidence. Historical per-stage model IDs are unavailable in repository artifacts and are not fabricated; the evidence pack records that limit. Documentation-only validation: `git diff --check` passed.
+
+### Hosted API preparation — 2026-12-04
+
+Added draft authenticated remote mode, exact origin/host checks, smaller upload/session limits, and hosted frontend token entry/upload consent. API regression: 43 passed outside the restricted Windows runner; Angular production build passed with existing bundle warnings. Deployment is not complete: worker isolation and processing timeout enforcement remain required by AGENTS.md. Configuration and limitations are in docs/RENDER_API_DEPLOYMENT.md. Changes are uncommitted; no Python Render service has been created.
+
+
+### Hosted worker implementation — 2026-12-04
+
+Added authenticated gateway with separate disposable PDF worker, Linux memory/file/CPU limits, body/output bounds, serialized requests, worker timeout/reset and temporary-file cleanup. Token stays in gateway; frontend token remains in memory and uploads require consent. Full Windows suite: 228 passed; after cancellation/auth hardening, focused API suite: 44 passed. Ruff, formatting and mypy passed. Angular build passed with existing warnings. Linux workflow and actual Render deployment verification remain pending.
+

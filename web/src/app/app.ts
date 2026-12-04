@@ -3,6 +3,7 @@ import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@a
 import { FormsModule } from '@angular/forms';
 import { ApiDocumentMetadata, ApiDocumentSummary, ApiPageObject, LocalApiService, apiErrorMessage } from './local-api.service';
 import { PdfLayout, PdfViewerComponent } from './pdf-viewer.component';
+import { HOSTED_API_BASE_URL, isHostedStudio } from './deployment-config';
 
 interface WorkspaceTab { id: string; label: string; icon: string; }
 type ToolboxFilter = 'All' | 'Featured' | 'Favorites' | 'Recent' | 'Pages' | 'Annotate' | 'Optimize' | 'Security' | 'Export' | 'Append';
@@ -95,9 +96,10 @@ export class App {
   protected readonly toolboxFilter = signal<ToolboxFilter>('All');
   protected readonly favoriteTools = signal<string[]>([]);
   protected readonly recentTools = signal<string[]>([]);
-  protected readonly baseUrl = signal('http://127.0.0.1:8817');
+  protected readonly hostedStudio = isHostedStudio();
+  protected readonly baseUrl = signal(this.hostedStudio ? HOSTED_API_BASE_URL : 'http://127.0.0.1:8817');
   protected readonly token = signal('');
-  protected readonly message = signal('Connect to the optional local API to open or create a document.');
+  protected readonly message = signal('Connect to the optional TechnoPDF API to open or create a document.');
   protected readonly error = signal('');
   protected readonly confirmationMessage = signal<string | null>(null);
   private confirmationResolver: ((approved: boolean) => void) | null = null;
@@ -165,6 +167,10 @@ export class App {
   }
 
   protected async connect(): Promise<void> {
+    if (this.hostedStudio && this.token().trim().length < 32) {
+      this.error.set('Enter the hosted API access token (at least 32 characters).');
+      return;
+    }
     await this.run(async () => {
       this.documents.set(await this.api.listDocuments(this.baseUrl(), this.token()));
       this.connected.set(true);
@@ -173,7 +179,7 @@ export class App {
         this.selectedId.set(doc.document_id);
         await this.loadDocument(doc);
       }
-      this.message.set('Connected to the loopback API.');
+      this.message.set(this.hostedStudio ? 'Connected. PDF work runs temporarily on Render.' : 'Connected to the loopback API.');
     });
   }
 
@@ -202,9 +208,14 @@ export class App {
     input.value = '';
     if (!file) return;
     if (!this.connected()) {
-      this.error.set('Connect to the local API before opening a PDF.');
+      this.error.set('Connect to the API before opening a PDF.');
       return;
     }
+    if (this.hostedStudio && file.size > 20 * 1024 * 1024) {
+      this.error.set('Hosted API uploads are limited to 20 MiB per PDF.');
+      return;
+    }
+    if (this.hostedStudio && !await this.confirm('Upload this PDF to Render for processing? The original file on your device will not be changed. Render keeps working files temporarily; a restart or idle sleep clears them.')) return;
     await this.run(async () => {
       const doc = await this.api.uploadPdf(this.baseUrl(), this.token(), file);
       this.documents.update((items) => [...items, doc]);
@@ -934,7 +945,7 @@ export class App {
 
   protected openImagesToPdfPicker(): void {
     if (!this.connected()) {
-      this.error.set('Connect to the local API before converting images.');
+      this.error.set('Connect to the API before converting images.');
       return;
     }
     document.getElementById('image-pdf-files')?.click();
@@ -945,8 +956,9 @@ export class App {
     const files = Array.from(input.files ?? []);
     input.value = '';
     if (!files.length) return;
-    if (files.length > 100) {
-      this.error.set('Select no more than 100 images at once.');
+    const maxImageCount = this.hostedStudio ? 10 : 100;
+    if (files.length > maxImageCount) {
+      this.error.set(`Select no more than ${maxImageCount} images at once.`);
       return;
     }
     if (files.some((file) => {
@@ -958,8 +970,12 @@ export class App {
       this.error.set('Choose PNG, JPEG, WebP, BMP, or TIFF images. SVG and HEIC are not supported yet.');
       return;
     }
-    if (files.some((file) => file.size > 64 * 1024 * 1024) || files.reduce((sum, file) => sum + file.size, 0) > 256 * 1024 * 1024) {
-      this.error.set('Each image must be 64 MiB or smaller and the combined upload must be no larger than 256 MiB.');
+    const maxImageBytes = this.hostedStudio ? 20 * 1024 * 1024 : 64 * 1024 * 1024;
+    const maxBatchBytes = this.hostedStudio ? 20 * 1024 * 1024 : 256 * 1024 * 1024;
+    if (files.some((file) => file.size > maxImageBytes) || files.reduce((sum, file) => sum + file.size, 0) > maxBatchBytes) {
+      this.error.set(this.hostedStudio
+        ? 'The hosted API limits the total image upload to 20 MiB.'
+        : 'Each image must be 64 MiB or smaller and the combined upload must be no larger than 256 MiB.');
       return;
     }
     this.pendingImagePdfFiles.set(files);
@@ -990,7 +1006,8 @@ export class App {
     }
     const size = this.imagePdfPageSize();
     const orientation = this.imagePdfOrientation();
-    if (!await this.confirm(`Create a ${size.toUpperCase()} PDF with ${files.length} image page${files.length === 1 ? '' : 's'}? The selected images will be sent to the local API.`)) return;
+    const destination = this.hostedStudio ? 'Render for processing' : 'the local API';
+    if (!await this.confirm(`Create a ${size.toUpperCase()} PDF with ${files.length} image page${files.length === 1 ? '' : 's'}? The selected images will be sent to ${destination}.`)) return;
     this.editorDialog.set(null);
     await this.run(async () => {
       const doc = await this.api.createPdfFromImages(this.baseUrl(), this.token(), files, {
@@ -1015,8 +1032,9 @@ export class App {
       this.error.set('Choose a PNG, JPEG, WebP, BMP, or TIFF image.');
       return;
     }
-    if (file.size > 64 * 1024 * 1024) {
-      this.error.set('Image files must be 64 MiB or smaller.');
+    const maxImageBytes = this.hostedStudio ? 20 * 1024 * 1024 : 64 * 1024 * 1024;
+    if (file.size > maxImageBytes) {
+      this.error.set(this.hostedStudio ? 'Hosted API images are limited to 20 MiB.' : 'Image files must be 64 MiB or smaller.');
       return;
     }
     this.pendingImage.set(file);
@@ -1054,6 +1072,7 @@ export class App {
       this.error.set('Image positions must be nonnegative and dimensions must be positive.');
       return;
     }
+    if (this.hostedStudio && !await this.confirm('Upload this image to Render for processing?')) return;
     this.editorDialog.set(null);
     await this.run(async () => {
       const revision = await this.api.getRevision(this.baseUrl(), this.token(), doc.document_id);
@@ -1510,7 +1529,7 @@ export class App {
   protected toggleMenu(): void { this.menuOpen.update((value) => !value); }
   protected openPicker(): void {
     if (!this.connected()) {
-      this.error.set('Connect to the local API before opening a PDF.');
+      this.error.set('Connect to the API before opening a PDF.');
       return;
     }
     document.getElementById('pdf-file')?.click();
@@ -1600,7 +1619,7 @@ export class App {
         this.documents.set([]);
         this.selectedId.set(null);
         this.pdfBlob.set(null);
-        this.message.set(status === 401 ? 'Local API token expired. Enter the current token and reconnect.' : 'Local API is unavailable. Start it, then reconnect.');
+        this.message.set(status === 401 ? 'API access token was rejected. Enter the current token and reconnect.' : 'API is unavailable. Check the API service and reconnect.');
       }
       this.error.set(apiErrorMessage(error));
     }
