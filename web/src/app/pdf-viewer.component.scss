@@ -1,0 +1,21 @@
+:host { display: flex; position: relative; flex: 1; min-height: 0; overflow: hidden; }
+.page-scroller { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 28px; scroll-behavior: smooth; }
+.page-list { display: flex; flex-direction: column; align-items: center; gap: var(--tp-page-gap-px); min-height: 100%; }
+.page-list.spread { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; align-items: start; gap: var(--tp-page-gap-px); }
+.page-list.paged { min-height: 100%; align-content: center; }
+.page-slot { position: relative; width: min(100%, 900px); min-width: 0; background: var(--page); box-shadow: 0 3px 15px #0003; overflow: hidden; }
+.page-list.spread .page-slot { width: 100%; }
+.page-slot canvas { display: block; max-width: none; margin: 0 auto; background: #fff; }
+.pdf-link-overlay { position: absolute; z-index: 1; display: block; box-sizing: border-box; background: #2563eb12; border: 1px dashed #2563eb88; }
+.pdf-link-overlay:hover { background: #2563eb24; border-style: solid; }
+.pdf-link-overlay:focus-visible { outline: 2px solid #2563eb; outline-offset: 1px; }
+.pdf-note-overlay { position: absolute; z-index: 3; display: grid; place-items: center; width: 25px; height: 25px; padding: 0; color: #2d2b27; background: #ffd66b; border: 1px solid #a87918; border-radius: 3px; box-shadow: 0 2px 5px #0004; cursor: pointer; }
+.pdf-note-overlay:hover,.pdf-note-overlay.open { background: #ffe7a6; }
+.pdf-note-overlay:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+.pdf-note-icon { font-size: 17px; line-height: 1; }
+.pdf-note-content { position: absolute; top: 28px; left: 0; z-index: 1; width: min(280px, 60vw); max-height: 180px; overflow: auto; padding: 10px 12px; color: #242326; background: #fff3c4; border: 1px solid #bd9a44; border-radius: 5px; box-shadow: 0 5px 15px #0004; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 "Segoe UI", Arial, sans-serif; }
+.page-number { position: absolute; bottom: 7px; right: 8px; padding: 2px 5px; color: #555; background: #ffffffc9; border-radius: 3px; font-size: 10px; pointer-events: none; }
+.viewer-message { margin: auto; max-width: 520px; padding: 18px; color: var(--muted); text-align: center; line-height: 1.6; }
+.viewer-message.error { color: #ff9898; }
+.loading { position: absolute; z-index: 2; top: 12px; left: 50%; transform: translateX(-50%); padding: 8px 12px; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 5px; box-shadow: 0 2px 12px #0004; }
+@media (max-width: 700px) { .page-scroller { padding: 12px; }.page-list.spread { grid-template-columns: 1fr; }.page-list.spread .page-slot { width: min(100%, 560px); margin-inline: auto; } }

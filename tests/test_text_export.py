@@ -79,9 +79,18 @@ def test_utf8_text_export_is_atomic_and_does_not_overwrite(pdf_path: Path, tmp_p
         )
 
 
-@pytest.mark.parametrize("image_format,extension", [(ImageFormat.PNG, "png"), (ImageFormat.JPEG, "jpg")])
+@pytest.mark.parametrize(
+    "image_format,extension,pillow_format",
+    [
+        (ImageFormat.PNG, "png", "PNG"),
+        (ImageFormat.JPEG, "jpg", "JPEG"),
+        (ImageFormat.WEBP, "webp", "WEBP"),
+        (ImageFormat.BMP, "bmp", "BMP"),
+        (ImageFormat.TIFF, "tiff", "TIFF"),
+    ],
+)
 def test_page_image_export_uses_renderer_and_stable_names(
-    pdf_path: Path, tmp_path: Path, image_format: ImageFormat, extension: str
+    pdf_path: Path, tmp_path: Path, image_format: ImageFormat, extension: str, pillow_format: str
 ) -> None:
     output_dir = tmp_path / "images"
     output_dir.mkdir()
@@ -93,11 +102,12 @@ def test_page_image_export_uses_renderer_and_stable_names(
         approved_write_roots=(tmp_path,),
         image_format=image_format,
         dpi=72,
+        quality=87,
     )
     assert outputs == (output_dir / f"text_page_0002.{extension}",)
     with Image.open(io.BytesIO(outputs[0].read_bytes())) as image:
         assert image.size == (100, 200)
-        assert image.format == ("PNG" if extension == "png" else "JPEG")
+        assert image.format == pillow_format
     with pytest.raises(ValueError, match="DPI"):
         export_page_images(
             pdf_path,

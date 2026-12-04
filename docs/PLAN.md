@@ -2,11 +2,17 @@
 
 ## Objective and constraints
 
-Deliver a functional Windows-first native PDF editor and creator using Python 3.12, uv and PySide6. Conventional PDF processing must work offline and without API keys. Use open-source dependencies, preserve Apache-2.0 project licensing and all applicable upstream notices, and do not ship a Rust runtime, web application, Electron or FastAPI service. Do not publish or push without explicit approval.
+Deliver a functional Windows-first native PDF editor and creator using Python 3.12, uv and PySide6. Conventional PDF processing must work offline and without API keys. Use open-source dependencies, preserve Apache-2.0 project licensing and all applicable upstream notices, and do not ship a Rust runtime or Electron. The approved optional web edition uses Angular/PDF.js and FastAPI while the desktop stays independent. Do not publish or push without explicit approval.
 
 This is a source-guided migration plan. It is not a promise of complete PDFCraft parity. The original narrow MVP schedule is superseded by the phased native-editor roadmap below. Deep Agents, BYOK, and MCP are suspended until separately approved; they are not prerequisites for ordinary editing.
 
 ## Revised expansion roadmap — implementation in progress
+
+### MVP release boundary
+
+For the first usable release, MVP means P0–P3 only: offline viewing and navigation; page organization; blank, plain-text and image PDF creation; adding text/images; undo/redo; safe Save As; and bounded editing of app-added text plus supported isolated image draws. Existing source-authored text replacement is an explicitly limited capability, not a general text editor. Unsupported document structures must be refused without changing the session. P4–P8 are post-MVP and do not block an MVP candidate, though P8 packaging and mandatory quality/security gates are still required before calling any build release-ready. Day 5 AI/BYOK and Day 6 MCP remain suspended.
+
+Current MVP state: P0–P2 are complete; P3 is in progress. Added-text body dragging is implemented and covered by real Qt mouse events, history and save/reopen checks. The latest native Windows attempt failed to select visible added text (“No text run at that point”), so P3 and MVP remain open until this UI issue is resolved and the native editing/save/reopen checks pass.
 
 The source-backed comparison is in `docs/FEATURE_INVENTORY.md`; design proposals are in `docs/CREATION_ARCHITECTURE.md` and `docs/EDITING_ARCHITECTURE.md`; baseline gaps and native evidence are in `docs/FUNCTIONAL_GAP_ANALYSIS.md` and `docs/E2E_TEST_REPORT.md`. The user has now authorized implementation through this roadmap. Work one phase at a time, meet its exit gate, update evidence, then continue to the next phase. Do not implement all phases in one undifferentiated change.
 
@@ -134,3 +140,7 @@ Annotations, text/image insertion, watermarking, OCR, conversion, hybrid RAG, ad
 ## Approval state
 
 The user approved Day 1, conditionally approved Day 2, separately authorized Day 3, and has now conditionally approved Day 4 after its named Day 3 checkpoint verification. Day 4 implementation is authorized and must stop at its review boundary. Day 5 is not authorized.
+
+## Approved product delivery extension — 2026-12-03
+
+The product owner approved the separate Angular/TypeScript/CDK/PDF.js web edition and optional FastAPI/Pydantic adapter. AGENTS.md now permits this architecture. Implementation proceeds through desktop recovery and multipage reading, desktop editing/save verification, shared services, API, Angular viewer/editor, then professional tools in vertical slices. AI, BYOK and MCP remain suspended. Remote deployment requires authentication, authorization, worker isolation and resource-limit evidence. No release readiness is implied.

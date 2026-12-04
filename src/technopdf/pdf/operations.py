@@ -8,19 +8,26 @@ PDFCraft's richer object importer is not reimplemented here.
 
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal, cast
 
+import pikepdf
+from PIL import Image
 from pypdf import PdfReader, PdfWriter
 from pypdf._page import PageObject
-from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NameObject
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NameObject, RectangleObject
 
 from technopdf.errors import DocumentOpenError, DocumentWriteError, InvalidPageError
+from technopdf.pdf.render import PdfiumRenderer
 
 MAX_INPUT_BYTES = 1_073_741_824
 MAX_OUTPUT_BYTES = 1_073_741_824
@@ -113,6 +120,14 @@ class DocumentInspection:
     pages: tuple[tuple[int, float, float, int], ...]
     has_signatures: bool | None
     is_encrypted: bool
+    subject: str | None = None
+    creator: str | None = None
+    producer: str | None = None
+    keywords: str | None = None
+    creation_date: str | None = None
+    modification_date: str | None = None
+    file_size_bytes: int = 0
+    pdf_version: str | None = None
 
 
 class ManagedPdfSession:
@@ -293,7 +308,17 @@ def inspect_pdf(path: Path, *, approved_read_roots: Sequence[Path], password: st
         reader = PdfReader(path, strict=False)
         encrypted = reader.is_encrypted
         if encrypted and password is None:
-            return DocumentInspection(path, None, None, None, (), None, True)
+            return DocumentInspection(
+                path,
+                None,
+                None,
+                None,
+                (),
+                None,
+                True,
+                file_size_bytes=path.stat().st_size,
+                pdf_version=reader.pdf_header,
+            )
         if encrypted and not reader.decrypt(password or ""):
             raise DocumentOpenError("PDF password was rejected")
         if not reader.pages or len(reader.pages) > MAX_PAGES:
@@ -317,6 +342,14 @@ def inspect_pdf(path: Path, *, approved_read_roots: Sequence[Path], password: st
             pages=pages,
             has_signatures=signed,
             is_encrypted=encrypted,
+            subject=_metadata_string(metadata.get("/Subject")),
+            creator=_metadata_string(metadata.get("/Creator")),
+            producer=_metadata_string(metadata.get("/Producer")),
+            keywords=_metadata_string(metadata.get("/Keywords")),
+            creation_date=_metadata_string(metadata.get("/CreationDate")),
+            modification_date=_metadata_string(metadata.get("/ModDate")),
+            file_size_bytes=path.stat().st_size,
+            pdf_version=reader.pdf_header,
         )
     except DocumentOpenError:
         raise
@@ -436,6 +469,77 @@ def rotate_pages(
     return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
 
 
+def compress_pdf(
+    source: Path,
+    destination: Path,
+    *,
+    quality: Literal["low", "medium", "high"] = "medium",
+    optimize_images: bool = True,
+    remove_metadata: bool = False,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Recompress PDF streams and optionally optimize embedded raster images."""
+    if quality not in {"low", "medium", "high"}:
+        raise ValueError("compression quality must be low, medium, or high")
+    if not isinstance(optimize_images, bool) or not isinstance(remove_metadata, bool):
+        raise ValueError("compression options must be boolean")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    destination_path = _approved_path(destination, approved_write_roots, must_exist=False)
+    source_paths = {source.resolve()}
+    if destination_path in source_paths:
+        raise DocumentWriteError("output path must differ from every source PDF")
+    if not destination_path.parent.is_dir():
+        raise DocumentWriteError("output directory must already exist")
+    if destination_path.exists() and not overwrite:
+        raise DocumentWriteError("output already exists; set overwrite=True to replace it")
+    jpeg_quality = {"low": 40, "medium": 65, "high": 85}[quality]
+    with tempfile.TemporaryDirectory(prefix="technopdf-compress-", dir=destination_path.parent) as temp_dir:
+        temporary_path = Path(temp_dir) / "optimized.pdf"
+        job = (
+            pikepdf.JobBuilder()
+            .input(source)
+            .output(temporary_path)
+            .compress(object_streams="generate", recompress_flate=True, compression_level=6)
+        )
+        if optimize_images:
+            job.optimize_images(min_width=50, min_height=50, jpeg_quality=jpeg_quality)
+        if remove_metadata:
+            job.remove_info().remove_metadata()
+        job.run()
+        size = temporary_path.stat().st_size
+        if size > MAX_OUTPUT_BYTES:
+            raise DocumentWriteError("output PDF exceeds the configured size limit")
+        validated = PdfReader(temporary_path, strict=True)
+        if validated.is_encrypted or not validated.pages or len(validated.pages) != len(reader.pages):
+            raise DocumentWriteError("compressed PDF failed page-count or structural validation")
+        if destination_path.exists() and not overwrite:
+            raise DocumentWriteError("output already exists; set overwrite=True to replace it")
+        publication_fd, publication_name = tempfile.mkstemp(
+            prefix=f".{destination_path.stem}.", suffix=".tmp.pdf", dir=destination_path.parent
+        )
+        publication_path = Path(publication_name)
+        try:
+            with os.fdopen(publication_fd, "wb") as output, temporary_path.open("rb") as input_stream:
+                while chunk := input_stream.read(1024 * 1024):
+                    output.write(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+            if overwrite:
+                os.replace(publication_path, destination_path)
+            elif os.name == "nt":
+                os.rename(publication_path, destination_path)
+            else:
+                os.link(publication_path, destination_path)
+                publication_path.unlink()
+        finally:
+            publication_path.unlink(missing_ok=True)
+        return OperationResult(destination_path, len(validated.pages))
+
+
 def insert_blank_page(
     source: Path,
     destination: Path,
@@ -549,6 +653,56 @@ def delete_pages(
     return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
 
 
+def remove_blank_pages(
+    source: Path,
+    destination: Path,
+    *,
+    threshold: float = 99,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Remove pages whose bounded PDFium render has low grayscale entropy.
+
+    The threshold follows PDFCraft's conversion: values from 90 to 99.9 map
+    to an entropy limit of (100 - threshold) * 0.02, with a 0.01 floor.
+    """
+    if not math.isfinite(threshold) or not 90 <= threshold <= 99.9:
+        raise ValueError("blankness threshold must be between 90 and 99.9")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    if not reader.pages:
+        raise ValueError("PDF has no pages")
+
+    entropy_limit = max(0.01, (100 - threshold) * 0.02)
+    blank_pages: list[int] = []
+    with PdfiumRenderer(source, max_page_dimension=4096, max_page_pixels=16_000_000) as renderer:
+        for page_number in range(1, len(reader.pages) + 1):
+            png = renderer.render_thumbnail(page_number, max_dimension=512)
+            with Image.open(BytesIO(png)) as image:
+                histogram = image.convert("L").histogram()
+            total_pixels = sum(histogram)
+            entropy = -sum((count / total_pixels) * math.log2(count / total_pixels) for count in histogram if count)
+            if entropy < entropy_limit:
+                blank_pages.append(page_number)
+
+    if len(blank_pages) == len(reader.pages):
+        raise ValueError("all pages appear blank; refusing to remove every page")
+    if blank_pages:
+        return delete_pages(
+            source,
+            destination,
+            blank_pages,
+            approved_read_roots=approved_read_roots,
+            approved_write_roots=approved_write_roots,
+            overwrite=overwrite,
+        )
+
+    writer = _copy_all(reader)
+    return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
+
+
 def reorder_pages(
     source: Path,
     destination: Path,
@@ -567,6 +721,210 @@ def reorder_pages(
     for index in indexes:
         _add_page(writer, reader.pages[index])
     _copy_metadata(reader, writer)
+    return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
+
+
+def divide_pages(
+    source: Path,
+    destination: Path,
+    division_type: str,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Split every simple page into vector-preserving sections in reading order."""
+    grids = {"vertical": (2, 1), "horizontal": (1, 2), "grid-2x2": (2, 2), "grid-3x3": (3, 3)}
+    if division_type not in grids:
+        raise ValueError("division_type must be vertical, horizontal, grid-2x2, or grid-3x3")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    cols, rows = grids[division_type]
+    if len(reader.pages) * cols * rows > MAX_PAGES:
+        raise DocumentWriteError("divided PDF would exceed the configured page limit")
+    writer = PdfWriter()
+    for page in reader.pages:
+        if int(page.get("/Rotate", 0)) % 360:
+            raise UnsupportedDocumentError("page division currently requires unrotated pages")
+        media = tuple(float(value) for value in page.mediabox)
+        crop = tuple(float(value) for value in page.cropbox)
+        if crop != media:
+            raise UnsupportedDocumentError("page division currently requires matching crop and media boxes")
+        left, bottom, right, top = crop
+        width, height = (right - left) / cols, (top - bottom) / rows
+        for row in range(rows):
+            for col in range(cols):
+                x0 = left + col * width
+                y0 = top - (row + 1) * height
+                section = RectangleObject((x0, y0, x0 + width, y0 + height))
+                _add_page(writer, page)
+                output_page = writer.pages[-1]
+                output_page.mediabox = section
+                output_page.cropbox = section
+    _copy_metadata(reader, writer)
+    return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
+
+
+def crop_pages(
+    source: Path,
+    destination: Path,
+    page_numbers: Sequence[int],
+    *,
+    top: float,
+    bottom: float,
+    left: float,
+    right: float,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Crop page view boxes inward by point margins without removing content."""
+    margins = (top, bottom, left, right)
+    if any(not math.isfinite(value) or value < 0 or value > 14400 for value in margins):
+        raise ValueError("crop margins must be finite PDF-point values between 0 and 14400")
+    if not any(margins):
+        raise ValueError("at least one crop margin must be greater than zero")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    indexes = _validate_pages(page_numbers, len(reader.pages), allow_duplicates=False)
+    writer = PdfWriter()
+    for index, page in enumerate(reader.pages):
+        _add_page(writer, page)
+        if index not in indexes:
+            continue
+        if int(page.get("/Rotate", 0)) % 360:
+            raise UnsupportedDocumentError("margin crop currently requires unrotated pages")
+        x0, y0, x1, y1 = (float(value) for value in page.cropbox)
+        new_box = (x0 + left, y0 + bottom, x1 - right, y1 - top)
+        if new_box[2] <= new_box[0] or new_box[3] <= new_box[1]:
+            raise ValueError(f"crop margins leave page {index + 1} with no visible area")
+        writer.pages[-1].cropbox = RectangleObject(new_box)
+    _copy_metadata(reader, writer)
+    return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
+
+
+def edit_pdf_metadata(
+    source: Path,
+    destination: Path,
+    *,
+    title: str | None = None,
+    author: str | None = None,
+    subject: str | None = None,
+    keywords: Sequence[str] | None = None,
+    creator: str | None = None,
+    producer: str | None = None,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Update standard PDF Info metadata while preserving unspecified values."""
+    updates: dict[str, str] = {}
+    for key, value in (
+        ("/Title", title),
+        ("/Author", author),
+        ("/Subject", subject),
+        ("/Creator", creator),
+        ("/Producer", producer),
+    ):
+        if value is not None:
+            updates[key] = value
+    if keywords is not None:
+        updates["/Keywords"] = ", ".join(keywords)
+    if not updates:
+        raise ValueError("at least one metadata field must be supplied")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    writer = _copy_all(reader)
+    writer.add_metadata({"/ModDate": datetime.now(UTC).strftime("D:%Y%m%d%H%M%SZ"), **updates})
+    return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
+
+
+def remove_pdf_metadata(
+    source: Path,
+    destination: Path,
+    *,
+    remove_title: bool = True,
+    remove_author: bool = True,
+    remove_subject: bool = True,
+    remove_keywords: bool = True,
+    remove_creator: bool = True,
+    remove_producer: bool = True,
+    remove_creation_date: bool = True,
+    remove_modification_date: bool = True,
+    remove_xmp: bool = True,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Remove selected document-level Info fields and catalog XMP metadata."""
+    selected = {
+        "/Title": remove_title,
+        "/Author": remove_author,
+        "/Subject": remove_subject,
+        "/Keywords": remove_keywords,
+        "/Creator": remove_creator,
+        "/Producer": remove_producer,
+        "/CreationDate": remove_creation_date,
+        "/ModDate": remove_modification_date,
+    }
+    if not any(selected.values()) and not remove_xmp:
+        raise ValueError("select at least one metadata field to remove")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    writer = _copy_all(reader)
+    info_ref = writer._info
+    if info_ref is None:
+        raise ValueError("PDF has no document Info dictionary")
+    info = cast(DictionaryObject, info_ref.get_object())
+    for key, enabled in selected.items():
+        if enabled:
+            info.pop(NameObject(key), None)
+    if remove_xmp:
+        writer._root_object.pop(NameObject("/Metadata"), None)
+    return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
+
+
+def add_pdf_bookmark(
+    source: Path,
+    destination: Path,
+    *,
+    title: str,
+    page_number: int,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Add one interoperable PDF outline item at a one-based page number."""
+    if not isinstance(title, str) or not title.strip() or len(title) > 500:
+        raise ValueError("bookmark title must contain 1 to 500 characters")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    index = _validate_pages((page_number,), len(reader.pages), allow_duplicates=False)[0]
+    writer = _copy_all(reader)
+    writer.add_outline_item(title.strip(), index)
+    return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
+
+
+def remove_pdf_annotations(
+    source: Path,
+    destination: Path,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Remove every page annotation from an otherwise supported PDF."""
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,), allow_annotations=True)
+    writer = _copy_all(reader)
+    for page in writer.pages:
+        page.pop(NameObject("/Annots"), None)
     return _publish(writer, Path(destination), (source,), approved_write_roots, overwrite)
 
 
@@ -609,7 +967,7 @@ def _open_reader(path: Path) -> PdfReader:
         raise DocumentOpenError("PDF could not be parsed") from exc
 
 
-def _ensure_safe_rewrite(readers: Iterable[PdfReader]) -> None:
+def _ensure_safe_rewrite(readers: Iterable[PdfReader], *, allow_annotations: bool = False) -> None:
     """Refuse structures this dependency-replacement adapter cannot preserve."""
     for reader in readers:
         if _has_signatures(reader):
@@ -640,8 +998,56 @@ def _ensure_safe_rewrite(readers: Iterable[PdfReader]) -> None:
             raise UnsupportedDocumentError("Bookmarks, labels, actions, tagged structure, or threads are not preserved")
         if names_dict.get("/Dests") is not None or names_dict.get("/JavaScript") is not None:
             raise UnsupportedDocumentError("Named destinations or embedded JavaScript are not preserved")
-        if any(page.get("/Annots") is not None for page in reader.pages):
-            raise UnsupportedDocumentError("Page annotations and links are not rewritten by this operation backend")
+        if allow_annotations:
+            continue
+        for page in reader.pages:
+            annots = page.get("/Annots")
+            if annots is None:
+                continue
+            entries = annots.get_object()
+            if not isinstance(entries, ArrayObject) or len(entries) > 10_000:
+                raise UnsupportedDocumentError("Page annotations are not preserved by this operation backend")
+            for reference in entries:
+                annotation = reference.get_object()
+                if not isinstance(annotation, DictionaryObject):
+                    raise UnsupportedDocumentError("Page annotations are not preserved by this operation backend")
+                subtype = annotation.get("/Subtype")
+                if subtype == "/Text":
+                    if any(
+                        annotation.get(key) is not None
+                        for key in ("/A", "/AA", "/JS", "/Open", "/Dest", "/IRT", "/Popup")
+                    ):
+                        raise UnsupportedDocumentError(
+                            "Actionable, threaded, or popup text annotations are not preserved"
+                        )
+                    contents = annotation.get("/Contents")
+                    if not isinstance(contents, str) or len(contents) > 8_000:
+                        raise UnsupportedDocumentError(
+                            "Text annotation content is missing or exceeds the supported limit"
+                        )
+                    continue
+                if subtype != "/Link":
+                    raise UnsupportedDocumentError("Only safe external links and standalone text notes are preserved")
+                if any(annotation.get(key) is not None for key in ("/AA", "/JS", "/Open", "/Dest", "/IRT", "/Popup")):
+                    raise UnsupportedDocumentError("Actionable or threaded link annotations are not preserved")
+                action_ref = annotation.get("/A")
+                action = action_ref.get_object() if action_ref is not None else None
+                if not isinstance(action, DictionaryObject) or action.get("/S") != "/URI":
+                    raise UnsupportedDocumentError("Only external URI link annotations are preserved")
+                uri = action.get("/URI")
+                if not isinstance(uri, str) or not _is_safe_external_uri(uri):
+                    raise UnsupportedDocumentError("Only safe HTTP, HTTPS, or mailto link annotations are preserved")
+
+
+def _is_safe_external_uri(uri: str) -> bool:
+    from urllib.parse import urlsplit
+
+    if not 1 <= len(uri) <= 2048 or any(ord(char) < 0x20 for char in uri):
+        return False
+    parsed = urlsplit(uri)
+    if parsed.scheme in {"http", "https"}:
+        return bool(parsed.hostname) and parsed.username is None and parsed.password is None
+    return parsed.scheme == "mailto" and bool(parsed.path) and "@" in parsed.path and not parsed.netloc
 
 
 def _has_signatures(reader: PdfReader) -> bool:
@@ -803,6 +1209,18 @@ def _publish(
         raise DocumentWriteError("PDF output could not be validated or published") from exc
     finally:
         temporary_path.unlink(missing_ok=True)
+
+
+def publish_pdf_writer(
+    writer: PdfWriter,
+    destination: Path,
+    sources: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    *,
+    overwrite: bool = False,
+) -> OperationResult:
+    """Validate and atomically publish a writer output under approved roots."""
+    return _publish(writer, destination, sources, approved_write_roots, overwrite)
 
 
 def _resolved_directory(path: Path, approved_roots: Sequence[Path]) -> Path:

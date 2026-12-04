@@ -1,5 +1,6 @@
 .venv/
 .uv-cache/
+.build-cache/
 .python-runtimes/
 __pycache__/
 *.py[cod]

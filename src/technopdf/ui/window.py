@@ -15,13 +15,14 @@ from pathlib import Path
 from typing import Protocol, cast
 from uuid import UUID
 
-from PySide6.QtCore import QObject, QRunnable, QSize, QStandardPaths, Qt, QThreadPool, Signal, Slot
+from PySide6.QtCore import QObject, QRect, QRunnable, QSize, QStandardPaths, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
     QDragEnterEvent,
     QDropEvent,
     QImage,
+    QKeyEvent,
     QMouseEvent,
     QPainter,
     QPen,
@@ -29,6 +30,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
+    QDialog,
     QDockWidget,
     QFileDialog,
     QInputDialog,
@@ -37,13 +40,16 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QTabBar,
     QTabWidget,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -61,6 +67,8 @@ from technopdf.pdf.operations import (
 from technopdf.sessions import DocumentSessionManager
 from technopdf.tools.commands import build_session_executor, execute_desktop_command, execute_desktop_file_command
 from technopdf.tools.registry import ToolResult
+from technopdf.ui.icons import svg_icon
+from technopdf.ui.theme_tokens import DARK, LAYOUT, LIGHT
 
 
 class DocumentView(Protocol):
@@ -270,6 +278,8 @@ class _OpenDocument:
     cache: OrderedDict[tuple[int, int], QPixmap] = field(default_factory=OrderedDict)
     generation: int = 0
     thumb_cache: OrderedDict[int, QPixmap] = field(default_factory=OrderedDict)
+    layout_mode: int = 0
+    cover_page: bool = False
 
 
 class _PageCanvas(QLabel):
@@ -279,11 +289,13 @@ class _PageCanvas(QLabel):
     gesture_started = Signal(float, float)
     gesture_moved = Signal(float, float)
     gesture_finished = Signal(float, float)
+    gesture_cancelled = Signal()
 
     def __init__(self) -> None:
         super().__init__("Rendering…")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(240, 320)
         self.setStyleSheet("background: #333; color: #eee;")
         self._selection: tuple[float, float, float, float] | None = None
@@ -301,6 +313,7 @@ class _PageCanvas(QLabel):
             x = event.position().x() - x0
             y = event.position().y() - y0
             if 0 <= x < size.width() and 0 <= y < size.height():
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
                 self.clicked.emit(x / size.width(), y / size.height())
                 self.gesture_started.emit(x / size.width(), y / size.height())
                 event.accept()
@@ -317,11 +330,21 @@ class _PageCanvas(QLabel):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         point = self._normalized_point(event.position().x(), event.position().y())
-        if point is not None and event.button() == Qt.MouseButton.LeftButton:
-            self.gesture_finished.emit(*point)
+        if event.button() == Qt.MouseButton.LeftButton:
+            if point is not None:
+                self.gesture_finished.emit(*point)
+            else:
+                self.gesture_cancelled.emit()
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.gesture_cancelled.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _normalized_point(self, x: float, y: float) -> tuple[float, float] | None:
         pixmap = self.pixmap()
@@ -372,16 +395,26 @@ class _DocumentPane(QWidget):
         self.thumbnails = _ThumbnailList(self)
         self.thumbnails.setMaximumWidth(190)
         self.thumbnails.setIconSize(QSize(120, 160))
+        self.thumbnails.setVisible(False)
         self.thumbnails.currentRowChanged.connect(self._thumbnail_selected)
         self.page_label = _PageCanvas()
+        self.single_canvas = self.page_label
         self.page_label.clicked.connect(self._canvas_clicked)
         self.page_label.gesture_started.connect(self._canvas_gesture_started)
         self.page_label.gesture_moved.connect(self._canvas_gesture_moved)
         self.page_label.gesture_finished.connect(self._canvas_gesture_finished)
+        self.page_label.gesture_cancelled.connect(self._canvas_gesture_cancelled)
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.scroll_area.setWidget(self.page_label)
+        self.multi_surface = QWidget()
+        self.page_rects: dict[int, QRect] = {}
+        self.visible_canvases: dict[int, _PageCanvas] = {}
+        self.page_requests: dict[int, int] = {}
+        self._layout_key: tuple[int, bool, float, int, int] | None = None
+        self._placing_pages = False
+        self.scroll_area.verticalScrollBar().valueChanged.connect(self._scroll_changed)
         splitter = QSplitter()
         splitter.addWidget(self.thumbnails)
         splitter.addWidget(self.scroll_area)
@@ -418,12 +451,22 @@ class _DocumentPane(QWidget):
     def _canvas_gesture_finished(self, x: float, y: float) -> None:
         self.owner._handle_canvas_gesture_finished(self, x, y)
 
+    def _canvas_gesture_cancelled(self) -> None:
+        self.owner._handle_canvas_gesture_cancelled(self)
+
     def _update_indicator(self) -> None:
         self.owner.page_label.setText(f"Page {self.state.page} / {self.state.document.info.page_count}")
-        self.owner.page_spin.setValue(self.state.page)
+        blocked = self.owner.page_spin.blockSignals(True)
         self.owner.page_spin.setMaximum(max(1, self.state.document.info.page_count))
+        self.owner.page_spin.setValue(self.state.page)
+        self.owner.page_spin.blockSignals(blocked)
 
     def show_page(self, page: int) -> None:
+        if self.state.layout_mode:
+            self.state.page = page
+            self._update_indicator()
+            self._show_multi_page(page)
+            return
         if self.state.page != page:
             self.page_label.set_selection(None)
         self.state.page = page
@@ -439,6 +482,131 @@ class _DocumentPane(QWidget):
             self.page_label.setText("Rendering…")
             self.owner._schedule_render(self.state, page, self.state.zoom, False)
         self._request_thumbnails(page)
+
+    def set_layout_mode(self, mode: int) -> None:
+        page = self.state.page
+        self._placing_pages = True
+        self.owner._clear_selected_added_image()
+        self.state.layout_mode = mode
+        self.state.generation = -1
+        self.page_requests.clear()
+        self._layout_key = None
+        old = self.scroll_area.takeWidget()
+        if old is not None:
+            old.hide()
+            old.setParent(self)
+        if mode:
+            self.scroll_area.setWidgetResizable(False)
+            self.scroll_area.setWidget(self.multi_surface)
+        else:
+            self.page_label = self.single_canvas
+            self.scroll_area.setWidgetResizable(True)
+            self.scroll_area.setWidget(self.page_label)
+        self._placing_pages = False
+        self.show_page(page)
+
+    def _show_multi_page(self, page: int) -> None:
+        self._placing_pages = True
+        count = self.state.document.info.page_count
+        session = getattr(self.state.document, "session", None)
+        revision = session.revision if session is not None else 0
+        key = (self.state.layout_mode, self.state.cover_page, self.state.zoom, count, revision)
+        if self._layout_key != key or self.state.layout_mode == 2:
+            self.page_requests.clear()
+            self.page_label = self.single_canvas
+            for canvas in self.visible_canvases.values():
+                canvas.deleteLater()
+            self.visible_canvases.clear()
+            self.page_rects.clear()
+            two_up = self.state.layout_mode in (2, 3)
+            rows: list[list[int]] = []
+            numbers = list(range(1, count + 1))
+            if two_up:
+                if self.state.cover_page and numbers:
+                    rows.append([numbers.pop(0)])
+                rows.extend(numbers[i : i + 2] for i in range(0, len(numbers), 2))
+            else:
+                rows = [[number] for number in numbers]
+            if self.state.layout_mode == 2:
+                rows = [next(row for row in rows if page in row)]
+            y, total_width = 16, 0
+            for row in rows:
+                x, row_height = 16, 0
+                for number in row:
+                    info = self.state.document.renderer.page_info(number)  # type: ignore[attr-defined]
+                    width = max(1, round(info.width_points * self.state.zoom))
+                    height = max(1, round(info.height_points * self.state.zoom))
+                    self.page_rects[number] = QRect(x, y, width, height)
+                    x += width + 12
+                    row_height = max(row_height, height)
+                total_width = max(total_width, x + 4)
+                y += row_height + 16
+            self.multi_surface.setFixedSize(total_width, y)
+            self._layout_key = key
+        rect = self.page_rects.get(page)
+        if rect is not None and self.state.layout_mode in (1, 3):
+            self.scroll_area.verticalScrollBar().setValue(rect.top() - 16)
+        self._placing_pages = False
+        self._render_visible_pages()
+        QTimer.singleShot(0, self._render_visible_pages)
+
+    def _scroll_changed(self, _value: int) -> None:
+        if self.state.layout_mode and not self._placing_pages:
+            self._render_visible_pages()
+            top = self.scroll_area.verticalScrollBar().value()
+            center = top + self.scroll_area.viewport().height() // 2
+            current = next((n for n, rect in self.page_rects.items() if rect.top() <= center <= rect.bottom()), None)
+            if current is not None and not self.owner._image_gesture and not self.owner._text_gesture:
+                self.state.page = current
+                self._update_indicator()
+
+    def _render_visible_pages(self) -> None:
+        if not self.state.layout_mode or self.owner._active_pane() is not self:
+            return
+        top = self.scroll_area.verticalScrollBar().value()
+        height = self.scroll_area.viewport().height()
+        viewport = QRect(0, top, self.multi_surface.width(), height)
+        expanded = viewport.adjusted(0, -height // 2, 0, height // 2)
+        visible = [number for number, rect in self.page_rects.items() if rect.intersects(expanded)][:8]
+        for number, request in list(self.page_requests.items()):
+            if number not in visible:
+                job = self.owner._jobs.get(request)
+                if job is not None and self.owner._pool.tryTake(job):
+                    self.owner._jobs.pop(request, None)
+                    self.owner._pending.pop(request, None)
+                self.page_requests.pop(number, None)
+        for number in list(self.visible_canvases):
+            if number not in visible:
+                removed_canvas = self.visible_canvases.pop(number)
+                if self.page_label is removed_canvas:
+                    self.page_label = self.single_canvas
+                removed_canvas.deleteLater()
+        for number in visible:
+            canvas = self.visible_canvases.get(number)
+            if canvas is None:
+                canvas = _PageCanvas()
+                canvas.setParent(self.multi_surface)
+                canvas.setMinimumSize(1, 1)
+                canvas.setGeometry(self.page_rects[number])
+                canvas.clicked.connect(lambda x, y, n=number: self._multi_clicked(n, x, y))
+                canvas.gesture_started.connect(self._canvas_gesture_started)
+                canvas.gesture_moved.connect(self._canvas_gesture_moved)
+                canvas.gesture_finished.connect(self._canvas_gesture_finished)
+                canvas.gesture_cancelled.connect(self._canvas_gesture_cancelled)
+                canvas.show()
+                self.visible_canvases[number] = canvas
+            cached = self.state.cache.get((number, round(self.state.zoom * 100)))
+            if cached is not None:
+                canvas.setPixmap(cached)
+            elif number not in self.page_requests:
+                self.owner._schedule_render(self.state, number, self.state.zoom, False)
+                self.page_requests[number] = self.owner._request_id
+
+    def _multi_clicked(self, page: int, x: float, y: float) -> None:
+        self.state.page = page
+        self.page_label = self.visible_canvases[page]
+        self._update_indicator()
+        self._canvas_clicked(x, y)
 
     def _request_thumbnails(self, page: int) -> None:
         count = self.state.document.info.page_count
@@ -485,17 +653,349 @@ class MainWindow(QMainWindow):
         self._busy_documents: set[int] = set()
         self._selected_image: tuple[int, int, str, tuple[float, float, float, float]] | None = None
         self._selected_text: tuple[int, int, str, tuple[float, float, float, float], str] | None = None
+        self._selected_added_text: tuple[int, int, str, tuple[float, float, float, float], str] | None = None
         self._image_gesture: tuple[int, int, str, tuple[float, float, float, float], float, float, str] | None = None
+        self._text_gesture: tuple[int, int, str, tuple[float, float, float, float], float, float] | None = None
         self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.setMovable(True)
         self.tabs.setTabsClosable(True)
+        self.tabs.tabBar().hide()
         self.tabs.currentChanged.connect(self._activate_tab)
         self.tabs.tabCloseRequested.connect(self.close_tab)
         self.setCentralWidget(self.tabs)
+        self._make_workspace_toolbar()
         self._make_toolbar()
         self._make_menus()
+        self._make_inspector()
+        self._make_tool_rail()
         self._make_search_panel()
+        self._make_view_status_controls()
         self.statusBar().showMessage("Ready — documents stay on this device")
-        self._apply_theme(False)
+        self.dark_action.setChecked(True)
+
+    def _make_workspace_toolbar(self) -> None:
+        document_header = QToolBar("Documents", self)
+        document_header.setMovable(False)
+        document_header.setObjectName("DocumentHeader")
+        self.addToolBar(document_header)
+        self.home_button = QToolButton(self)
+        self.home_button.setText("Home")
+        self.home_button.setToolTip("Open the start workspace")
+        self.home_button.clicked.connect(self.show_home)
+        document_header.addWidget(self.home_button)
+        self.document_tabs = QTabBar(self)
+        self.document_tabs.setObjectName("DocumentTabs")
+        self.document_tabs.setDocumentMode(True)
+        self.document_tabs.setMovable(True)
+        self.document_tabs.setTabsClosable(True)
+        self.document_tabs.setUsesScrollButtons(True)
+        self.document_tabs.setExpanding(False)
+        self.document_tabs.setMinimumWidth(320)
+        self.document_tabs.currentChanged.connect(self.tabs.setCurrentIndex)
+        self.document_tabs.tabCloseRequested.connect(self.close_tab)
+        self.document_tabs.tabMoved.connect(self._document_tab_moved)
+        document_header.addWidget(self.document_tabs)
+        self.open_button = QToolButton(self)
+        self.open_button.setText("Open")
+        self.open_button.setToolTip("Open a PDF")
+        self.open_button.clicked.connect(self.open_dialog)
+        document_header.addWidget(self.open_button)
+        self.document_header = document_header
+        self.addToolBarBreak()
+
+        toolbar = QToolBar("Workspace", self)
+        toolbar.setMovable(False)
+        toolbar.setObjectName("WorkspaceToolbar")
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.addToolBar(toolbar)
+        self.menu_button = QToolButton(self)
+        self.menu_button.setText("Menu")
+        self.menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        toolbar.addWidget(self.menu_button)
+        toolbar.addSeparator()
+        modes = QTabBar()
+        modes.setObjectName("WorkspaceModes")
+        modes.setShape(QTabBar.Shape.RoundedSouth)
+        modes.addTab("All Tools")
+        modes.addTab("Read")
+        modes.addTab("Edit")
+        modes.addTab("Convert")
+        modes.addTab("E-Sign")
+        modes.setCurrentIndex(1)
+        self.workspace_modes = modes
+        modes.setTabToolTip(3, "Conversion workflows are not part of the current MVP")
+        modes.setTabToolTip(4, "Signing workflows are not part of the current MVP")
+        modes.currentChanged.connect(self._workspace_mode_changed)
+        toolbar.addWidget(modes)
+        toolbar.addSeparator()
+        self.workspace_search = QLineEdit()
+        self.workspace_search.setPlaceholderText("Find tools and commands")
+        self.workspace_search.setMaximumWidth(260)
+        self.workspace_search.returnPressed.connect(self._show_search)
+        toolbar.addWidget(self.workspace_search)
+        self.workspace_toolbar = toolbar
+
+    def _sync_document_tabs(self) -> None:
+        tabs = self.document_tabs
+        tabs.blockSignals(True)
+        while tabs.count() > self.tabs.count():
+            tabs.removeTab(tabs.count() - 1)
+        while tabs.count() < self.tabs.count():
+            tabs.addTab("")
+        for index in range(self.tabs.count()):
+            title = self.tabs.tabText(index)
+            tabs.setTabText(index, title)
+            tabs.setTabToolTip(index, title)
+        if self.tabs.count():
+            tabs.setCurrentIndex(self.tabs.currentIndex())
+        tabs.blockSignals(False)
+
+    def _document_tab_moved(self, source: int, target: int) -> None:
+        if source == target or not (0 <= source < self.tabs.count() and 0 <= target < self.tabs.count()):
+            return
+        widget = self.tabs.widget(source)
+        if widget is None:
+            return
+        was_blocked = self.tabs.blockSignals(True)
+        title = self.tabs.tabText(source)
+        self.tabs.removeTab(source)
+        self.tabs.insertTab(target, widget, title)
+        self.tabs.setCurrentIndex(target)
+        self.tabs.blockSignals(was_blocked)
+        self._sync_document_tabs()
+        self._activate_tab(target)
+
+    def show_home(self) -> None:
+        """Show a small start surface with working create and open actions."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("TechnoPDF Studio — Home")
+        dialog.setMinimumWidth(360)
+        layout = QVBoxLayout(dialog)
+        heading = QLabel("TechnoPDF Studio")
+        heading.setObjectName("HomeHeading")
+        layout.addWidget(heading)
+        layout.addWidget(QLabel("Create a PDF or open a document to continue."))
+        selected: dict[str, Callable[[], None]] = {}
+
+        def choose(action: Callable[[], None]) -> None:
+            selected["action"] = action
+            dialog.accept()
+
+        for label, callback in (
+            ("Open PDF…", self.open_dialog),
+            ("New blank PDF…", self.create_blank_document),
+            ("Create PDF from text…", self.create_text_document),
+            ("Create PDF from images…", self.create_image_document),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked=False, action=callback: choose(action))
+            layout.addWidget(button)
+        dialog.exec()
+        action = selected.get("action")
+        if action is not None:
+            action()
+
+    def _make_inspector(self) -> None:
+        self.inspector = QDockWidget("Properties", self)
+        self.inspector.setObjectName("PropertiesInspector")
+        self.inspector.setAllowedAreas(Qt.DockWidgetArea.RightDockWidgetArea)
+        self.inspector.setMinimumWidth(220)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(12, 12, 12, 12)
+        self.inspector_title = QLabel("Document properties")
+        self.inspector_title.setObjectName("InspectorTitle")
+        self.inspector_details = QLabel("Select a supported text or image object to inspect it.")
+        self.inspector_details.setWordWrap(True)
+        layout.addWidget(self.inspector_title)
+        layout.addWidget(self.inspector_details)
+        self.text_size_button = QPushButton("Text size…", self)
+        self.text_size_button.clicked.connect(self.change_selected_text_size)
+        self.delete_text_button = QPushButton("Delete added text…", self)
+        self.delete_text_button.clicked.connect(self.delete_selected_text)
+        for button in (self.text_size_button, self.delete_text_button):
+            button.setEnabled(False)
+            layout.addWidget(button)
+        layout.addStretch(1)
+        self.inspector.setWidget(content)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.inspector)
+        self.inspector.hide()
+        rail = QDockWidget("Inspector tools", self)
+        rail.setObjectName("InspectorRail")
+        rail.setTitleBarWidget(QWidget(rail))
+        rail.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        rail.setFixedWidth(48)
+        rail_content = QWidget()
+        rail_layout = QVBoxLayout(rail_content)
+        rail_layout.setContentsMargins(4, 8, 4, 8)
+        properties = QToolButton(self)
+        properties.setText("ⓘ")
+        self.properties_button = properties
+        properties.setToolTip("Show object and document properties")
+        properties.setFixedSize(36, 36)
+        properties.clicked.connect(self._toggle_inspector)
+        rail_layout.addWidget(properties)
+        pages = QToolButton(self)
+        pages.setText("▤")
+        self.pages_button = pages
+        pages.setToolTip("Show or hide page thumbnails")
+        pages.setFixedSize(36, 36)
+        pages.clicked.connect(self._toggle_page_thumbnails)
+        rail_layout.addWidget(pages)
+        rail_layout.addStretch(1)
+        rail.setWidget(rail_content)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, rail)
+        self.inspector_rail = rail
+
+    def _toggle_page_thumbnails(self) -> None:
+        pane = self._active_pane()
+        if pane is None:
+            self.statusBar().showMessage("Open a PDF to browse its pages", 3000)
+            return
+        pane.thumbnails.setVisible(pane.thumbnails.isHidden())
+
+    def _toggle_inspector(self) -> None:
+        self.inspector.setVisible(self.inspector.isHidden())
+
+    def _refresh_inspector(self) -> None:
+        pane = self._active_pane()
+        added = self._selected_added_text
+        can_edit_added = pane is not None and added is not None and added[:2] == (id(pane.state), pane.state.page)
+        self.text_size_button.setEnabled(can_edit_added)
+        self.delete_text_button.setEnabled(can_edit_added)
+        if pane is None:
+            self.inspector_title.setText("Document properties")
+            self.inspector_details.setText("Open a PDF to inspect its pages or supported objects.")
+            return
+        state = pane.state
+        selected = self._selected_added_text or self._selected_image or self._selected_text
+        if selected is not None and selected[:2] == (id(state), state.page):
+            bounds = selected[3]
+            kind = (
+                "Added text"
+                if selected is self._selected_added_text
+                else "Image"
+                if selected is self._selected_image
+                else "Source text"
+            )
+            self.inspector_title.setText(kind)
+            self.inspector_details.setText(
+                f"Page {state.page}\n\nBounds\nX: {bounds[0]:.1f} pt\nY: {bounds[1]:.1f} pt\n"
+                f"Width: {bounds[2] - bounds[0]:.1f} pt\nHeight: {bounds[3] - bounds[1]:.1f} pt"
+            )
+            return
+        info = state.document.info
+        document_name = info.source_path.name if info.source_path is not None else "Untitled PDF"
+        self.inspector_title.setText("Document properties")
+        self.inspector_details.setText(
+            f"{document_name}\n\nPage {state.page} of {info.page_count}\nZoom {round(state.zoom * 100)}%"
+        )
+
+    def _workspace_mode_changed(self, index: int) -> None:
+        if index == 0 and hasattr(self, "all_tools_menu"):
+            point = self.workspace_toolbar.mapToGlobal(self.workspace_toolbar.rect().bottomLeft())
+            self.all_tools_menu.popup(point)
+        elif index == 2:
+            self.statusBar().showMessage("Edit tools are available in the left palette and Organize menu", 3500)
+        if index in (3, 4):
+            self.statusBar().showMessage("This workspace is outside the current MVP scope")
+
+    def _make_tool_rail(self) -> None:
+        dock = QDockWidget("Tools", self)
+        dock.setObjectName("ToolRail")
+        dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(4, 8, 4, 8)
+        layout.setSpacing(4)
+        self.tool_select_text = QPushButton("Select Text")
+        self.tool_select_text.setCheckable(True)
+        self.tool_select_text.setToolTip("Select and drag TechnoPDF-added text; source text is replacement-only")
+        self.tool_select_text.clicked.connect(lambda checked: self.select_source_text_action.setChecked(checked))
+        self.tool_select_image = QPushButton("Select Image")
+        self.tool_select_image.setCheckable(True)
+        self.tool_select_image.setToolTip("Select, drag, or resize a supported image")
+        self.tool_select_image.clicked.connect(lambda checked: self.select_added_image_action.setChecked(checked))
+        add_text = QPushButton("Add Text")
+        self.add_text_button = add_text
+        add_text.clicked.connect(self.add_text_to_page_dialog)
+        add_image = QPushButton("Add Image")
+        self.add_image_button = add_image
+        add_image.clicked.connect(self.add_image_to_page_dialog)
+        self.tool_select_text.setText("T")
+        self.tool_select_image.setText("▧")
+        add_text.setText("＋T")
+        add_image.setText("＋▧")
+        add_text.setToolTip("Add text to the current page")
+        add_image.setToolTip("Add an image to the current page")
+        for control in (self.tool_select_text, self.tool_select_image, add_text, add_image):
+            control.setFixedSize(36, 36)
+            layout.addWidget(control)
+        layout.addStretch(1)
+        dock.setWidget(panel)
+        dock.setTitleBarWidget(QWidget(dock))
+        dock.setFixedWidth(48)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
+        self.select_source_text_action.toggled.connect(self.tool_select_text.setChecked)
+        self.select_added_image_action.toggled.connect(self.tool_select_image.setChecked)
+        self.select_source_text_action.toggled.connect(self._refresh_inspector)
+        self.select_added_image_action.toggled.connect(self._refresh_inspector)
+
+    def _make_view_status_controls(self) -> None:
+        """Put compact navigation and zoom controls at the lower-right edge."""
+        bar = self.statusBar()
+        self.layout_mode = QComboBox(self)
+        self.layout_mode.setObjectName("PageLayoutMode")
+        self.layout_mode.addItem("Single page")
+        self.layout_mode.addItems(("Continuous", "Two-page", "Two-page continuous"))
+        self.layout_mode.setEnabled(True)
+        self.layout_mode.setToolTip("Page layout")
+        self.layout_mode.currentIndexChanged.connect(self._change_page_layout)
+        self.cover_checkbox = QCheckBox("Cover page", self)
+        self.cover_checkbox.toggled.connect(self._change_cover_page)
+        self.page_spin.setMaximumWidth(62)
+        self.page_spin.setToolTip("Current page")
+        self.page_label.setMinimumWidth(58)
+        self.zoom_label = QLabel("100%", self)
+        self.zoom_label.setMinimumWidth(42)
+        self.zoom_minus = QToolButton(self)
+        self.zoom_minus.setText("−")
+        self.zoom_minus.setToolTip("Zoom out")
+        self.zoom_minus.clicked.connect(lambda: self.zoom_by(1 / 1.2))
+        self.zoom_plus = QToolButton(self)
+        self.zoom_plus.setText("+")
+        self.zoom_plus.setToolTip("Zoom in")
+        self.zoom_plus.clicked.connect(lambda: self.zoom_by(1.2))
+        self.fit_button = QToolButton(self)
+        self.fit_button.setText("Fit")
+        self.fit_button.setToolTip("Fit page in the document area")
+        self.fit_button.clicked.connect(lambda: self.fit_page(width_only=False))
+        for widget in (
+            self.layout_mode,
+            self.cover_checkbox,
+            self.previous_page_button,
+            self.page_spin,
+            self.page_label,
+            self.next_page_button,
+            self.zoom_minus,
+            self.zoom_label,
+            self.zoom_plus,
+            self.fit_button,
+        ):
+            bar.addPermanentWidget(widget)
+
+    def _change_page_layout(self, mode: int) -> None:
+        pane = self._active_pane()
+        if pane is not None:
+            pane.set_layout_mode(mode)
+
+    def _change_cover_page(self, enabled: bool) -> None:
+        pane = self._active_pane()
+        if pane is not None:
+            pane.state.cover_page = enabled
+            pane._layout_key = None
+            pane.show_page(pane.state.page)
 
     def _open_default_document(self, path: Path, password: str | None) -> DocumentView:
         from technopdf.pdf.operations import inspect_pdf
@@ -543,39 +1043,19 @@ class MainWindow(QMainWindow):
         )
 
     def _make_toolbar(self) -> None:
-        toolbar = QToolBar("Viewer")
-        toolbar.setMovable(False)
-        self.addToolBar(toolbar)
-        open_action = QAction("Open", self)
-        open_action.triggered.connect(self.open_dialog)
-        toolbar.addAction(open_action)
-        toolbar.addSeparator()
-        prev = QAction("Previous", self)
-        prev.triggered.connect(lambda: self.set_page(self._page() - 1))
-        toolbar.addAction(prev)
-        next_action = QAction("Next", self)
-        next_action.triggered.connect(lambda: self.set_page(self._page() + 1))
-        toolbar.addAction(next_action)
         self.page_spin = QSpinBox()
         self.page_spin.setMinimum(1)
         self.page_spin.setMaximum(1)
         self.page_spin.valueChanged.connect(self.set_page)
-        toolbar.addWidget(self.page_spin)
         self.page_label = QLabel("Page 0 / 0")
-        toolbar.addWidget(self.page_label)
-        toolbar.addSeparator()
-        minus = QAction("−", self)
-        minus.triggered.connect(lambda: self.zoom_by(1 / 1.2))
-        toolbar.addAction(minus)
-        plus = QAction("+", self)
-        plus.triggered.connect(lambda: self.zoom_by(1.2))
-        toolbar.addAction(plus)
-        fit_page = QAction("Fit Page", self)
-        fit_page.triggered.connect(lambda: self.fit_page(width_only=False))
-        toolbar.addAction(fit_page)
-        fit_width = QAction("Fit Width", self)
-        fit_width.triggered.connect(lambda: self.fit_page(width_only=True))
-        toolbar.addAction(fit_width)
+        self.previous_page_button = QToolButton(self)
+        self.previous_page_button.setText("‹")
+        self.previous_page_button.setToolTip("Previous page")
+        self.previous_page_button.clicked.connect(lambda: self.step_page(-1))
+        self.next_page_button = QToolButton(self)
+        self.next_page_button.setText("›")
+        self.next_page_button.setToolTip("Next page")
+        self.next_page_button.clicked.connect(lambda: self.step_page(1))
 
     def _make_menus(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
@@ -615,6 +1095,13 @@ class MainWindow(QMainWindow):
         self.dark_action = QAction("Dark Theme", self, checkable=True)
         self.dark_action.toggled.connect(self._apply_theme)
         view_menu.addAction(self.dark_action)
+        view_menu.addAction("Fit Page", lambda: self.fit_page(width_only=False))
+        view_menu.addAction("Fit Width", lambda: self.fit_page(width_only=True))
+        full_screen = QAction("Full Screen", self, checkable=True)
+        full_screen.setShortcut("F11")
+        full_screen.toggled.connect(lambda enabled: self.showFullScreen() if enabled else self.showNormal())
+        view_menu.addAction(full_screen)
+        self.addAction(full_screen)
         self.search_action = QAction("Search Text", self)
         self.search_action.setShortcut("Ctrl+F")
         self.search_action.triggered.connect(self._show_search)
@@ -631,11 +1118,19 @@ class MainWindow(QMainWindow):
         self.organize_menu.addAction("Duplicate Selected Pages…", self.duplicate_pages_dialog)
         self.organize_menu.addAction("Add Text to Current Page…", self.add_text_to_page_dialog)
         self.organize_menu.addAction("Edit Added Text…", self.edit_added_text_dialog)
+        self.organize_menu.addAction("Change Selected Added Text Size…", self.change_selected_text_size)
+        self.organize_menu.addAction("Delete Selected Added Text…", self.delete_selected_text)
         self.organize_menu.addAction("Inspect Page Content…", self.inspect_page_content_dialog)
         self.organize_menu.addAction("Add Image to Current Page…", self.add_image_to_page_dialog)
         self.select_added_image_action = QAction("Select Supported Image by Click", self, checkable=True)
         self.organize_menu.addAction(self.select_added_image_action)
-        self.select_source_text_action = QAction("Select Text Run by Click", self, checkable=True)
+        self.select_source_text_action = QAction("Select Text to Move/Replace by Click", self, checkable=True)
+        self.select_source_text_action.toggled.connect(
+            lambda enabled: self.select_added_image_action.setChecked(False) if enabled else None
+        )
+        self.select_added_image_action.toggled.connect(
+            lambda enabled: self.select_source_text_action.setChecked(False) if enabled else None
+        )
         self.organize_menu.addAction(self.select_source_text_action)
         self.organize_menu.addAction("Replace Selected Source Text…", self.replace_selected_source_text)
         self.organize_menu.addAction("Move/Resize Selected Image…", self.transform_added_image_dialog)
@@ -646,17 +1141,56 @@ class MainWindow(QMainWindow):
         self.organize_menu.addAction("Export Text…", self.export_document_text)
         self.organize_menu.addAction("Export Current Page Image…", self.export_current_image)
         self.organize_menu.addAction("Export Selected Page Images…", self.export_selected_images)
+        self.all_tools_menu = QMenu("All Tools", self)
+        for label, callback in (
+            ("Open PDF…", self.open_dialog),
+            ("New Blank PDF…", self.create_blank_document),
+            ("Create PDF from Text…", self.create_text_document),
+            ("Create PDF from Images…", self.create_image_document),
+            ("Add Text to Current Page…", self.add_text_to_page_dialog),
+            ("Add Image to Current Page…", self.add_image_to_page_dialog),
+            ("Organize Pages…", self.reorder_pages_dialog),
+            ("Save As…", lambda: self.save_as()),
+        ):
+            self.all_tools_menu.addAction(label, callback)
+        compact_menu = QMenu("Menu", self)
+        compact_menu.addMenu(file_menu)
+        compact_menu.addMenu(edit_menu)
+        compact_menu.addMenu(view_menu)
+        compact_menu.addMenu(self.organize_menu)
+        self.menu_button.setMenu(compact_menu)
+        self.menuBar().setVisible(False)
 
     def _handle_canvas_click(self, pane: _DocumentPane, x_fraction: float, y_fraction: float) -> None:
         text_selection = self.select_source_text_action.isChecked()
         if not self.select_added_image_action.isChecked() and not text_selection:
+            selected = self._selected_image or self._selected_added_text or self._selected_text
+            if selected is None:
+                return
+            state = pane.state
+            if selected[:2] != (id(state), state.page):
+                self._clear_selected_added_image()
+                return
+            page_info_method = getattr(state.document.renderer, "page_info", None)
+            if page_info_method is None:
+                self._clear_selected_added_image()
+                return
+            page_info = page_info_method(state.page)
+            x = x_fraction * page_info.width_points
+            y = (1 - y_fraction) * page_info.height_points
+            bounds = selected[3]
+            if bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]:
+                # Keep an existing selection when the press begins on it so the
+                # following gesture_started event can initiate a drag.
+                return
+            self._clear_selected_added_image()
             return
         state = pane.state
         session = self._require_session(state)
         if session is None:
             self.select_added_image_action.setChecked(False)
             return
-        from technopdf.pdf.creation import inspect_page_content
+        from technopdf.pdf.creation import inspect_page_content, list_added_text_placements
 
         try:
             page_info_method = getattr(state.document.renderer, "page_info", None)
@@ -683,11 +1217,32 @@ class MainWindow(QMainWindow):
             ]
         except Exception as exc:
             self.select_added_image_action.setChecked(False)
-            self.statusBar().showMessage(f"Image selection unavailable: {exc}")
+            self.select_source_text_action.setChecked(False)
+            target = "Text" if text_selection else "Image"
+            self.statusBar().showMessage(f"{target} selection unavailable: {exc}")
             return
         self.select_added_image_action.setChecked(False)
         self.select_source_text_action.setChecked(False)
         if text_selection:
+            added_placements = list_added_text_placements(session.current_path, state.page)
+            added_matches = [
+                item
+                for item in added_placements
+                if item.bounds[0] <= x <= item.bounds[2] and item.bounds[1] <= y <= item.bounds[3]
+            ]
+            self._selected_image = None
+            self._selected_text = None
+            self._selected_added_text = None
+            if added_matches:
+                added = added_matches[-1]
+                self._selected_added_text = (id(state), state.page, added.text_id, added.bounds, added.text)
+                pane.page_label.set_selection(
+                    self._image_bounds_to_canvas(added.bounds, page_info.width_points, page_info.height_points)
+                )
+                self.statusBar().showMessage("Added text selected. Drag to move; choose Edit Added Text to replace.")
+                self._refresh_inspector()
+                return
+
             text_matches = [
                 item
                 for item in inventory.objects
@@ -697,11 +1252,13 @@ class MainWindow(QMainWindow):
                 and item.bounds[0] <= x <= item.bounds[2]
                 and item.bounds[1] <= y <= item.bounds[3]
             ]
-            self._selected_image = None
             if not text_matches:
-                self._selected_text = None
                 pane.page_label.set_selection(None)
                 self.statusBar().showMessage("No text run at that point")
+                self._selected_image = None
+                self._selected_text = None
+                self._selected_added_text = None
+                self._refresh_inspector()
                 return
             selected_text = text_matches[-1]
             assert selected_text.bounds is not None and selected_text.text is not None
@@ -712,21 +1269,28 @@ class MainWindow(QMainWindow):
                 selected_text.bounds,
                 selected_text.text,
             )
+            bounds = selected_text.bounds
             pane.page_label.set_selection(
-                self._image_bounds_to_canvas(selected_text.bounds, page_info.width_points, page_info.height_points)
+                self._image_bounds_to_canvas(bounds, page_info.width_points, page_info.height_points)
             )
-            self.statusBar().showMessage("Text run selected. Choose Organize > Replace Selected Source Text…")
+            self.statusBar().showMessage(
+                "Source text selected. Choose Replace Selected Source Text; dragging is unsupported for this text."
+            )
+            self._refresh_inspector()
             return
         if not matches:
             pane.page_label.set_selection(None)
             self._selected_image = None
             self._selected_text = None
+            self._selected_added_text = None
             self.statusBar().showMessage("No supported image at that point")
+            self._refresh_inspector()
             return
         placement = matches[-1]
         assert placement.bounds is not None
         self._selected_image = (id(state), state.page, placement.handle, placement.bounds)
         self._selected_text = None
+        self._selected_added_text = None
         page_width, page_height = page_info.width_points, page_info.height_points
         rect = (
             placement.bounds[0] / page_width,
@@ -736,10 +1300,27 @@ class MainWindow(QMainWindow):
         )
         pane.page_label.set_selection(rect)
         self.statusBar().showMessage("Image selected. Drag it to move; drag its lower-right handle to resize.")
+        self._refresh_inspector()
 
     def _handle_canvas_gesture_started(self, pane: _DocumentPane, x_fraction: float, y_fraction: float) -> None:
-        selected = self._selected_image
+        selected_text = self._selected_added_text
         state = pane.state
+        if selected_text is not None and selected_text[:2] == (id(state), state.page):
+            page_info_method = getattr(state.document.renderer, "page_info", None)
+            if page_info_method is None:
+                self._text_gesture = None
+                return
+            page_info = page_info_method(state.page)
+            x, y = x_fraction * page_info.width_points, (1 - y_fraction) * page_info.height_points
+            bounds = selected_text[3]
+            if bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]:
+                self._text_gesture = (*selected_text[:3], bounds, x_fraction, y_fraction)
+            else:
+                self._text_gesture = None
+            self._image_gesture = None
+            return
+        self._text_gesture = None
+        selected = self._selected_image
         if selected is None or selected[:2] != (id(state), state.page):
             self._image_gesture = None
             return
@@ -770,6 +1351,22 @@ class MainWindow(QMainWindow):
         self._image_gesture = (*selected[:3], bounds, x_fraction, y_fraction, mode)
 
     def _handle_canvas_gesture_moved(self, pane: _DocumentPane, x_fraction: float, y_fraction: float) -> None:
+        text_gesture = self._text_gesture
+        if text_gesture is not None and text_gesture[:2] == (id(pane.state), pane.state.page):
+            page_info_method = getattr(pane.state.document.renderer, "page_info", None)
+            if page_info_method is None:
+                return
+            page_info = page_info_method(pane.state.page)
+            bounds = self._translated_text_bounds(
+                text_gesture[3],
+                (x_fraction - text_gesture[4]) * page_info.width_points,
+                (text_gesture[5] - y_fraction) * page_info.height_points,
+            )
+            if self._text_bounds_fit_page(bounds, page_info.width_points, page_info.height_points):
+                pane.page_label.set_selection(
+                    self._image_bounds_to_canvas(bounds, page_info.width_points, page_info.height_points)
+                )
+            return
         gesture = self._image_gesture
         if gesture is None or gesture[0:2] != (id(pane.state), pane.state.page):
             return
@@ -777,15 +1374,63 @@ class MainWindow(QMainWindow):
         if page_info_method is None:
             return
         page_info = page_info_method(pane.state.page)
-        bounds = self._image_gesture_bounds(
+        image_bounds = self._image_gesture_bounds(
             gesture, x_fraction, y_fraction, page_info.width_points, page_info.height_points
         )
-        if bounds is not None:
+        if image_bounds is not None:
             pane.page_label.set_selection(
-                self._image_bounds_to_canvas(bounds, page_info.width_points, page_info.height_points)
+                self._image_bounds_to_canvas(image_bounds, page_info.width_points, page_info.height_points)
             )
 
     def _handle_canvas_gesture_finished(self, pane: _DocumentPane, x_fraction: float, y_fraction: float) -> None:
+        text_gesture = self._text_gesture
+        self._text_gesture = None
+        if text_gesture is not None:
+            if text_gesture[:2] != (id(pane.state), pane.state.page):
+                return
+            page_info_method = getattr(pane.state.document.renderer, "page_info", None)
+            if page_info_method is None:
+                self._handle_canvas_gesture_cancelled(pane)
+                return
+            page_info = page_info_method(pane.state.page)
+            dx = (x_fraction - text_gesture[4]) * page_info.width_points
+            dy = (text_gesture[5] - y_fraction) * page_info.height_points
+            moved = self._translated_text_bounds(text_gesture[3], dx, dy)
+            if abs(dx) < 0.01 and abs(dy) < 0.01:
+                return
+            if not self._text_bounds_fit_page(moved, page_info.width_points, page_info.height_points):
+                pane.page_label.set_selection(
+                    self._image_bounds_to_canvas(text_gesture[3], page_info.width_points, page_info.height_points)
+                )
+                self.statusBar().showMessage("Move text refused: the text must remain inside the page")
+                return
+            state = pane.state
+            session = self._require_session(state)
+            document_id = self._session_ids.get(id(state))
+            if session is None or document_id is None:
+                return
+            current_document_id = document_id
+            page = state.page
+            revision = session.revision
+            self._run_operation(
+                "Move Added Text",
+                lambda: execute_desktop_command(
+                    self._session_executor,
+                    name="text_transform_added",
+                    document_id=current_document_id,
+                    revision=revision,
+                    arguments={
+                        "page_number": page,
+                        "text_id": text_gesture[2],
+                        "dx": dx,
+                        "dy": dy,
+                    },
+                ),
+                state=state,
+                on_success=lambda _result: self._clear_selected_added_image(),
+                mutates=True,
+            )
+            return
         gesture = self._image_gesture
         self._image_gesture = None
         if gesture is None or gesture[0:2] != (id(pane.state), pane.state.page):
@@ -813,15 +1458,17 @@ class MainWindow(QMainWindow):
         if session is None or document_id is None:
             return
         x0, y0, x1, y1 = bounds
+        page = state.page
+        revision = session.revision
         self._run_operation(
             "Move/Resize Selected Image",
             lambda: execute_desktop_command(
                 self._session_executor,
                 name="image_transform_selected",
                 document_id=document_id,
-                revision=session.revision,
+                revision=revision,
                 arguments={
-                    "page_number": state.page,
+                    "page_number": page,
                     "object_handle": gesture[2],
                     "x": x0,
                     "y": y0,
@@ -833,6 +1480,46 @@ class MainWindow(QMainWindow):
             on_success=lambda _result: self._clear_selected_added_image(),
             mutates=True,
         )
+
+    def _handle_canvas_gesture_cancelled(self, pane: _DocumentPane) -> None:
+        text_gesture = self._text_gesture
+        self._text_gesture = None
+        image_gesture = self._image_gesture
+        self._image_gesture = None
+        if text_gesture is not None and text_gesture[:2] == (id(pane.state), pane.state.page):
+            page_info_method = getattr(pane.state.document.renderer, "page_info", None)
+            if page_info_method is None:
+                return
+            page_info = page_info_method(pane.state.page)
+            pane.page_label.set_selection(
+                self._image_bounds_to_canvas(
+                    text_gesture[3],
+                    page_info.width_points,
+                    page_info.height_points,
+                )
+            )
+        elif image_gesture is not None and image_gesture[:2] == (id(pane.state), pane.state.page):
+            page_info_method = getattr(pane.state.document.renderer, "page_info", None)
+            if page_info_method is None:
+                return
+            page_info = page_info_method(pane.state.page)
+            pane.page_label.set_selection(
+                self._image_bounds_to_canvas(
+                    image_gesture[3],
+                    page_info.width_points,
+                    page_info.height_points,
+                )
+            )
+
+    @staticmethod
+    def _translated_text_bounds(
+        original: tuple[float, float, float, float], dx: float, dy: float
+    ) -> tuple[float, float, float, float]:
+        return original[0] + dx, original[1] + dy, original[2] + dx, original[3] + dy
+
+    @staticmethod
+    def _text_bounds_fit_page(bounds: tuple[float, float, float, float], page_width: float, page_height: float) -> bool:
+        return bounds[0] >= 0 and bounds[1] >= 0 and bounds[2] <= page_width and bounds[3] <= page_height
 
     @staticmethod
     def _image_gesture_bounds(
@@ -862,8 +1549,12 @@ class MainWindow(QMainWindow):
     def _clear_selected_added_image(self) -> None:
         self._selected_image = None
         self._selected_text = None
+        self._selected_added_text = None
+        self._text_gesture = None
+        self._image_gesture = None
         for pane in self._panes.values():
             pane.page_label.set_selection(None)
+        self._refresh_inspector()
 
     def replace_selected_source_text(self) -> None:
         active = self._require_active_document()
@@ -887,14 +1578,16 @@ class MainWindow(QMainWindow):
         )
         if not accepted:
             return
+        page = state.page
+        revision = session.revision
         self._run_operation(
             "Replace Source Text",
             lambda: execute_desktop_command(
                 self._session_executor,
                 name="text_replace_source_line",
                 document_id=document_id,
-                revision=session.revision,
-                arguments={"page_number": state.page, "object_handle": selected[2], "text": text},
+                revision=revision,
+                arguments={"page_number": page, "object_handle": selected[2], "text": text},
             ),
             state=state,
             on_success=lambda _result: self._clear_selected_added_image(),
@@ -1007,6 +1700,7 @@ class MainWindow(QMainWindow):
         index = self.tabs.indexOf(pane)
         base_title = state.document.info.source_path.name if state.document.info.source_path else "Document"
         self.tabs.setTabText(index, f"{base_title}{'*' if state.is_dirty else ''}")
+        self._sync_document_tabs()
         pane.rebuild_thumbnails()
         pane.show_page(state.page)
 
@@ -1069,6 +1763,7 @@ class MainWindow(QMainWindow):
                 return
             title = current.name if current else destination.name
             self.tabs.setTabText(index, title)
+            self._sync_document_tabs()
             self.statusBar().showMessage(f"Saved a copy to {destination}")
             if on_saved is not None:
                 on_saved()
@@ -1700,14 +2395,16 @@ class MainWindow(QMainWindow):
         size, accepted = QInputDialog.getDouble(self, "Text Style", "Helvetica font size (points):", 12, 1, 200, 1)
         if not accepted:
             return
+        page = state.page
+        revision = session.revision
         self._run_operation(
             "Add Text",
             lambda: execute_desktop_command(
                 self._session_executor,
                 name="text_add",
                 document_id=document_id,
-                revision=session.revision,
-                arguments={"page_number": state.page, "text": text, "x": x, "y": y, "font_size": size},
+                revision=revision,
+                arguments={"page_number": page, "text": text, "x": x, "y": y, "font_size": size},
             ),
             state=state,
             mutates=True,
@@ -1745,16 +2442,59 @@ class MainWindow(QMainWindow):
         text, accepted = QInputDialog.getMultiLineText(self, "Edit Added Text", "Text (Windows-1252):", initial)
         if not accepted or not text:
             return
+        page = state.page
+        revision = session.revision
         self._run_operation(
             "Edit Added Text",
             lambda: execute_desktop_command(
                 self._session_executor,
                 name="text_edit_added",
                 document_id=document_id,
-                revision=session.revision,
-                arguments={"page_number": state.page, "text_id": text_id, "text": text},
+                revision=revision,
+                arguments={"page_number": page, "text_id": text_id, "text": text},
             ),
             state=state,
+            mutates=True,
+        )
+
+    def change_selected_text_size(self) -> None:
+        size, accepted = QInputDialog.getDouble(self, "Text size", "Font size (points):", 12, 1, 200, 1)
+        if accepted:
+            self._selected_text_command("text_style_added", {"font_size": size})
+
+    def delete_selected_text(self) -> None:
+        if self._selected_added_text is None:
+            self.statusBar().showMessage("Select app-added text first", 3500)
+            return
+        if (
+            QMessageBox.question(self, "Delete added text", "Delete the selected text block?")
+            == QMessageBox.StandardButton.Yes
+        ):
+            self._selected_text_command("text_delete_added", {})
+
+    def _selected_text_command(self, name: str, arguments: dict[str, object]) -> None:
+        pane = self._active_pane()
+        selected = self._selected_added_text
+        if pane is None or selected is None or selected[:2] != (id(pane.state), pane.state.page):
+            self.statusBar().showMessage("Select app-added text first", 3500)
+            return
+        state = pane.state
+        session = self._require_session(state)
+        document_id = self._session_ids.get(id(state))
+        if session is None or document_id is None:
+            return
+        page, revision, text_id = selected[1], session.revision, selected[2]
+        self._run_operation(
+            "Update selected text",
+            lambda: execute_desktop_command(
+                self._session_executor,
+                name=name,
+                document_id=document_id,
+                revision=revision,
+                arguments={"page_number": page, "text_id": text_id, **arguments},
+            ),
+            state=state,
+            on_success=lambda _result: self._clear_selected_added_image(),
             mutates=True,
         )
 
@@ -1819,14 +2559,17 @@ class MainWindow(QMainWindow):
         if not accepted:
             return
 
+        page = state.page
+        revision = session.revision
+
         def add_image() -> ToolResult:
             image_data = image_path.read_bytes()
             return execute_desktop_command(
                 self._session_executor,
                 name="image_add",
                 document_id=document_id,
-                revision=session.revision,
-                arguments={"page_number": state.page, "image_data": image_data, "x": x, "y": y, "width": width},
+                revision=revision,
+                arguments={"page_number": page, "image_data": image_data, "x": x, "y": y, "width": width},
             )
 
         self._run_operation("Add Image", add_image, state=state, mutates=True)
@@ -1876,15 +2619,17 @@ class MainWindow(QMainWindow):
                 return
             position.append(value)
         x, y, width, height = position
+        page = state.page
+        revision = session.revision
         self._run_operation(
             "Move/Resize Selected Image",
             lambda: execute_desktop_command(
                 self._session_executor,
                 name="image_transform_selected",
                 document_id=document_id,
-                revision=session.revision,
+                revision=revision,
                 arguments={
-                    "page_number": state.page,
+                    "page_number": page,
                     "object_handle": item_handle,
                     "x": x,
                     "y": y,
@@ -1923,14 +2668,16 @@ class MainWindow(QMainWindow):
             != QMessageBox.StandardButton.Yes
         ):
             return
+        page = state.page
+        revision = session.revision
         self._run_operation(
             "Delete Selected Image",
             lambda: execute_desktop_command(
                 self._session_executor,
                 name="image_delete_selected",
                 document_id=document_id,
-                revision=session.revision,
-                arguments={"page_number": state.page, "object_handle": selected[2]},
+                revision=revision,
+                arguments={"page_number": page, "object_handle": selected[2]},
             ),
             state=state,
             on_success=lambda _result: self._clear_selected_added_image(),
@@ -1961,14 +2708,16 @@ class MainWindow(QMainWindow):
         )
         if not accepted:
             return
+        page = state.page
+        revision = session.revision
         self._run_operation(
             "Rotate Selected Image",
             lambda: execute_desktop_command(
                 self._session_executor,
                 name="image_rotate_selected",
                 document_id=document_id,
-                revision=session.revision,
-                arguments={"page_number": state.page, "object_handle": selected[2], "degrees": degrees},
+                revision=revision,
+                arguments={"page_number": page, "object_handle": selected[2], "degrees": degrees},
             ),
             state=state,
             on_success=lambda _result: self._clear_selected_added_image(),
@@ -2002,14 +2751,16 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, "Image unavailable", f"The selected image could not be read: {exc}")
             return
+        page = state.page
+        revision = session.revision
         self._run_operation(
             "Replace Selected Image",
             lambda: execute_desktop_command(
                 self._session_executor,
                 name="image_replace_selected",
                 document_id=document_id,
-                revision=session.revision,
-                arguments={"page_number": state.page, "object_handle": selected[2], "image_data": image_data},
+                revision=revision,
+                arguments={"page_number": page, "object_handle": selected[2], "image_data": image_data},
             ),
             state=state,
             on_success=lambda _result: self._clear_selected_added_image(),
@@ -2031,6 +2782,7 @@ class MainWindow(QMainWindow):
         placeholder = QWidget()
         self._opening_tabs[resolved] = placeholder
         self.tabs.addTab(placeholder, f"Opening {resolved.name}…")
+        self._sync_document_tabs()
         self.tabs.setCurrentWidget(placeholder)
         self._schedule_open(resolved, password=None, generation=generation)
 
@@ -2063,6 +2815,7 @@ class MainWindow(QMainWindow):
             placeholder_index = self.tabs.indexOf(placeholder) if placeholder is not None else -1
             if placeholder_index >= 0:
                 self.tabs.removeTab(placeholder_index)
+                self._sync_document_tabs()
                 if placeholder is not None:
                     placeholder.deleteLater()
             self._opening.discard(path)
@@ -2076,6 +2829,7 @@ class MainWindow(QMainWindow):
         placeholder_index = self.tabs.indexOf(placeholder) if placeholder is not None else -1
         if placeholder_index >= 0:
             self.tabs.removeTab(placeholder_index)
+            self._sync_document_tabs()
             if placeholder is not None:
                 placeholder.deleteLater()
         if error or document is None:
@@ -2097,6 +2851,7 @@ class MainWindow(QMainWindow):
         self._documents[id(pane)] = state
         self._panes[id(pane)] = pane
         self.tabs.addTab(pane, path.name)
+        self._sync_document_tabs()
         self.tabs.setCurrentWidget(pane)
         pane.show_page(1)
         self.statusBar().showMessage(f"Opened {path}")
@@ -2106,15 +2861,30 @@ class MainWindow(QMainWindow):
         return self._panes.get(id(widget)) if widget else None
 
     def _activate_tab(self, _index: int) -> None:
+        tab_index = self.tabs.currentIndex()
+        self.document_tabs.blockSignals(True)
+        if tab_index >= 0 and tab_index < self.document_tabs.count():
+            self.document_tabs.setCurrentIndex(tab_index)
+        self.document_tabs.blockSignals(False)
         pane = self._active_pane()
         self._active_state = pane.state if pane else None
         if pane:
+            self.layout_mode.blockSignals(True)
+            self.layout_mode.setCurrentIndex(pane.state.layout_mode)
+            self.layout_mode.blockSignals(False)
+            self.cover_checkbox.blockSignals(True)
+            self.cover_checkbox.setChecked(pane.state.cover_page)
+            self.cover_checkbox.blockSignals(False)
             pane._update_indicator()
+            self.zoom_label.setText(f"{round(pane.state.zoom * 100)}%")
             pane.show_page(pane.state.page)
+            self._refresh_inspector()
         else:
             self.page_label.setText("Page 0 / 0")
             self.page_spin.setValue(1)
             self.page_spin.setMaximum(1)
+            self.zoom_label.setText("100%")
+            self._refresh_inspector()
 
     def _page(self) -> int:
         return self._active_state.page if self._active_state else 1
@@ -2123,12 +2893,26 @@ class MainWindow(QMainWindow):
         pane = self._active_pane()
         if pane and 1 <= page <= pane.state.document.info.page_count:
             pane.show_page(page)
+            self._refresh_inspector()
+
+    def step_page(self, direction: int) -> None:
+        pane = self._active_pane()
+        if pane is None:
+            return
+        if pane.state.layout_mode == 2 and pane.page_rects:
+            first, last = min(pane.page_rects), max(pane.page_rects)
+            target = last + 1 if direction > 0 else first - 1
+        else:
+            target = pane.state.page + direction
+        self.set_page(target)
 
     def zoom_by(self, factor: float) -> None:
         pane = self._active_pane()
         if pane:
             pane.state.zoom = min(8.0, max(0.1, pane.state.zoom * factor))
+            self.zoom_label.setText(f"{round(pane.state.zoom * 100)}%")
             pane.show_page(pane.state.page)
+            self._refresh_inspector()
 
     def fit_page(self, width_only: bool) -> None:
         pane = self._active_pane()
@@ -2141,9 +2925,13 @@ class MainWindow(QMainWindow):
             else:
                 width, height = 612.0, 792.0
             sx, sy = (viewport.width() - 28) / width, (viewport.height() - 28) / height
+            if pane.state.layout_mode in (2, 3):
+                sx = (viewport.width() - 44) / (width * 2)
             pane.state.zoom = min(sx, sy) if not width_only else sx
             pane.state.zoom = min(8.0, max(0.1, pane.state.zoom))
+            self.zoom_label.setText(f"{round(pane.state.zoom * 100)}%")
             pane.show_page(pane.state.page)
+            self._refresh_inspector()
 
     def _schedule_render(self, state: _OpenDocument, page: int, scale: float, thumbnail: bool) -> None:
         self._request_id += 1
@@ -2165,6 +2953,28 @@ class MainWindow(QMainWindow):
             return
         state, requested_page, is_thumbnail = pending
         if requested_page != page or bool(thumbnail) != is_thumbnail:
+            return
+        if not thumbnail and state.layout_mode:
+            pane = self._active_pane()
+            if pane is None or pane.state is not state or pane.page_requests.get(page) != request:
+                return
+            pane.page_requests.pop(page, None)
+            canvas = pane.visible_canvases.get(page)
+            if canvas is None:
+                return
+            if error:
+                canvas.setText("Could not render page")
+                return
+            image = QImage()
+            if not image.loadFromData(data):
+                return
+            pixmap = QPixmap.fromImage(image)
+            key = (page, round(state.zoom * 100))
+            state.cache[key] = pixmap
+            state.cache.move_to_end(key)
+            while len(state.cache) > 8:
+                state.cache.popitem(last=False)
+            canvas.setPixmap(pixmap)
             return
         if thumbnail:
             pane = self._panes.get(next((key for key, value in self._documents.items() if value is state), -1))
@@ -2244,22 +3054,55 @@ class MainWindow(QMainWindow):
                     self._pending.pop(request, None)
                     self._jobs.pop(request, None)
             document_id = self._session_ids.pop(id(state), None)
+            if isinstance(state.document, _RendererDocument):
+                # Close PDFium's handle before session cleanup removes its working revision.
+                # Windows keeps open files locked, so the reverse order can fail tab close.
+                state.document.renderer.close()
             if document_id is not None:
                 self._session_manager.close(document_id)
                 if isinstance(state.document, _RendererDocument):
                     state.document.session = None
             state.document.close()
         self.tabs.removeTab(index)
+        self._sync_document_tabs()
         if pane is not None:
             pane.deleteLater()
 
     def _apply_theme(self, dark: bool) -> None:
-        if dark:
-            self.setStyleSheet(
-                "QMainWindow,QWidget { background: #25282d; color: #e8eaed; } QToolBar { spacing: 6px; }"
-            )
-        else:
-            self.setStyleSheet("")
+        palette = DARK if dark else LIGHT
+        radius = LAYOUT["control_radius_px"]
+        self.setStyleSheet(
+            f"QMainWindow,QWidget {{ background: {palette['window']}; color: {palette['text']}; }}"
+            f"QMenuBar,QMenu,QToolBar,QDockWidget::title {{ background: {palette['toolbar']}; "
+            f"color: {palette['text']}; }}"
+            "QToolBar { spacing: 4px; border: 0; padding: 3px 6px; }"
+            f"QStatusBar {{ border-top: 1px solid {palette['border']}; }} QStatusBar::item {{ border: 0; }}"
+            "QTabWidget::pane { border: 0; } "
+            f"QTabBar::tab {{ background: {palette['toolbar']}; padding: 5px 10px; min-width: 72px; }}"
+            f"QTabBar::tab:selected {{ background: {palette['panel']}; border-bottom: 2px solid {palette['accent']}; }}"
+            f"QPushButton {{ background: {palette['panel']}; border: 1px solid {palette['border']}; "
+            f"border-radius: {radius}px; padding: 5px; }}"
+            f"QToolButton {{ background: transparent; border: 0; border-radius: {radius}px; padding: 3px; }}"
+            f"QToolButton:hover,QPushButton:hover {{ background: {palette['hover']}; }}"
+            f"QPushButton:checked {{ background: {palette['selected']}; }}"
+            f"QListWidget,QScrollArea {{ background: {palette['panel']}; border: 0; }}"
+        )
+        canvas_style = f"background: {palette['canvas']}; color: {palette['text']};"
+        color = palette["text"]
+        for control, icon_name, accessible_name in (
+            (self.tool_select_text, "select_text", "Select text"),
+            (self.tool_select_image, "select_image", "Select image"),
+            (self.add_text_button, "add_text", "Add text"),
+            (self.add_image_button, "add_image", "Add image"),
+            (self.properties_button, "properties", "Properties"),
+            (self.pages_button, "pages", "Pages"),
+            (self.fit_button, "fit_page", "Fit page"),
+        ):
+            control.setText("")
+            control.setAccessibleName(accessible_name)
+            control.setIcon(svg_icon(icon_name, color))
+        for pane in self._panes.values():
+            pane.page_label.setStyleSheet(canvas_style)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls() and all(

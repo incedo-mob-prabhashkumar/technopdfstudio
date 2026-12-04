@@ -379,6 +379,43 @@
       "upstream_tests": [],
       "python_tests": [],
       "parity_evidence": null
+    },
+    {
+      "module": "Native multipage reading and event recovery",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+      "source_paths": [
+        "crates/ui-egui/src/chrome/view_rail.rs",
+        "crates/ui-egui/tests/it/view.rs",
+        "crates/ui-egui/tests/it/page_view.rs",
+        "assets/icons/"
+      ],
+      "destination": "src/technopdf/ui/window.py; src/technopdf/ui/icons.py",
+      "strategy": "source_guided_conversion",
+      "upstream_tests": [
+        "crates/ui-egui/tests/it/view.rs",
+        "crates/ui-egui/tests/it/page_view.rs"
+      ],
+      "python_tests": [
+        "tests/test_ui.py",
+        "tests/test_ui_event_recovery.py"
+      ],
+      "parity_evidence": "Native Windows CUA showed two-page spread and continuous scroll on disposable six-page fixture; automated Qt layout/event tests pass; no full visual parity claim. Icon hashes retained in bundled provenance.json."
+    },
+    {
+      "module": "Added text size and deletion",
+      "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "source_paths": [
+        "crates/edit/src/text/rewrite.rs",
+        "crates/ui-egui/src/canvas/"
+      ],
+      "destination": "src/technopdf/pdf/creation.py; src/technopdf/tools/commands.py; src/technopdf/ui/window.py",
+      "strategy": "dependency_replacement",
+      "python_tests": [
+        "tests/test_text_properties.py",
+        "tests/test_ui.py::test_selected_text_properties_persist_and_undo_through_inspector"
+      ],
+      "parity_evidence": "Bounded canonical app-added Helvetica text; tested actual PDF rendering, history, saved output and source preservation. No arbitrary source-font editing or upstream parity claim."
     }
   ],
   "day_2": {
@@ -742,9 +779,12 @@
           "crates/edit/src/images.rs",
           "crates/edit/src/text/",
           "crates/edit/src/text/rewrite.rs::replace_line/refuse_clipping_text",
+          "crates/edit/src/added.rs::Content::with_rect",
           "crates/edit/src/tests.rs",
           "crates/automation/src/tools.rs",
           "crates/ui-egui/src/canvas/",
+          "crates/ui-egui/src/tools/content_ui.rs::added_press/added_drag/added_release",
+          "crates/ui-egui/tests/it/content.rs",
           "crates/edit/src/tests.rs"
         ]
       },
@@ -763,20 +803,23 @@
         "revision-bound deletion for uniquely resolved, positive axis-aligned image draws in exact q cm Do Q streams",
         "mark and list app-added Helvetica WinAnsi text blocks",
         "replace text in one app-added text block via session executor",
+        "move one tagged added-text block by validated dx/dy through text_transform_added; preview on canvas and commit once on release; Escape/outside release cancels",
         "list app-added standalone image placements",
         "move and resize a placement only when content stream is exactly q cm Do Q",
         "session revision checks, undo/redo and native Organize dialogs",
         "revision-bound clockwise/counterclockwise rotation for a unique orthogonal image draw in an isolated q cm Do Q stream; refuse flips, skew, shared streams and page-bound overflow",
         "replace the selected isolated raster draw with bounded PNG/JPEG while preserving its placement matrix and other original-resource uses",
         "replace one isolated source-authored WinAnsi text line when character/space counts and measured advance match; supports fixed-width Courier and explicit-width simple Type1/TrueType fonts",
-        "canvas click selection for text runs; service refuses unsupported fonts/encodings/metrics, clipping, malformed/shared streams and rotated/cropped pages"
+        "canvas click selection for text runs; service refuses unsupported fonts/encodings/metrics, clipping, malformed/shared streams and rotated/cropped pages",
+        "Qt-local widget mouse hit testing verified across zoom, page orientation, scrolling and simulated device-pixel ratios; outside clicks clear selection while inside presses retain it for drag gestures"
       ],
-      "python_tests": "tests/test_creation.py covers source Courier and explicit-width simple-font replacement, measured-advance/space/missing-width refusals, extraction/render, undo/redo and source preservation; tests/test_ui.py covers source text selection and executor replacement for both font cases",
-      "quality_gates": "pytest 102 passed; Ruff check passed; Ruff format check passed (66 files); mypy src passed (21 files); manifest JSON valid; git diff --check passed with expected Windows line-ending notices",
+      "python_tests": "tests/test_creation.py covers tagged text block movement, neighboring/source text preservation, stale handle and unsupported geometry refusals; tests/test_ui.py sends actual Qt mouse press/move/release through _PageCanvas and verifies added-text drag preview/commit/cancel/history, zoom, Save As, close/reopen and independent output validation alongside existing image/source-text tests",
+      "quality_gates": "pytest 118 passed; Ruff check passed; Ruff format check passed (66 files); mypy src passed (21 files); manifest JSON valid; git diff --check passed with expected Windows line-ending notices; uv build --offline passed and produced sdist and wheel",
       "parity_status": "partial; restricted simple WinAnsi line replacement preserves measured advance; no general text block/style, font engine, broad canvas, or arbitrary image parity claim",
-      "native_e2e_status": "Passed 2026-11-30: added and edited text, moved/resized /TPImage, Ctrl+Z/Ctrl+Y, Save As p3edited.pdf and second-tab reopen. Independent pypdf confirms revised text and image matrix [96, 0, 0, 64, 150, 100]. Source SHA-256 eb1cdc07909cf15e00e0dbf54af692738809ab28f5e1f87605938c1cbbeebfe4 unchanged; output SHA-256 a7b10f4a91fd873dd2d771c15af4b5843e81d57eff6959d4067bd8de988ff69f.",
+      "native_e2e_status": "Historical pass 2026-11-30: added/edited text, moved/resized /TPImage, Ctrl+Z/Ctrl+Y, Save As p3edited.pdf and second-tab reopen; pypdf confirms revised text and matrix [96, 0, 0, 64, 150, 100], original hash eb1cdc07909cf15e00e0dbf54af692738809ab28f5e1f87605938c1cbbeebfe4 unchanged, output hash a7b10f4a91fd873dd2d771c15af4b5843e81d57eff6959d4067bd8de988ff69f. Previous native text clicks failed because tagged added text depended on generic text-run inventory. Hit-test ordering is now fixed and automated regression passes; fresh native retest is pending because CUA could not target the app window. MVP gate stays open pending native confirmation.",
       "remaining": [
-        "native Windows E2E for click selection, drag-move, resize-handle gesture, deletion, rotation, image replacement and supported source text edit/save/reopen",
+        "diagnose and fix native added-text selection failure; then verify click selection, drag-move, undo/redo and Save As/reopen on Windows",
+        "native Windows E2E for image resize-handle gesture, deletion, rotation, image replacement and supported source text edit/save/reopen",
         "general source-authored text block replacement, styles and layout",
         "broader move/resize geometry, resource sharing, clipping and font support; arbitrary object editing",
         "hostile structure refusal fixtures",
@@ -796,6 +839,22 @@
         "image_replacement": "Automated service/executor and offscreen Qt file-picker path pass on a real PDF: PNG replacement preserves the selected draw bounds, retained text and source bytes, updates only its resource reference, produces a blue PDFium-rendered region, supports undo/redo, and rejects invalid image bytes without publishing output. Native Windows file-picker and save/reopen workflow remains unverified.",
         "source_text_replacement": "Automated real-PDF backend/executor and offscreen Qt UI tests pass for fixed-width Courier and explicit-width simple WinAnsi fonts. Replacement requires equal glyph and space counts plus equal measured advance; unequal advance, spaces, unsupported/missing metrics refuse. Extraction/render, source preservation and executor history verified. Native Windows workflow remains unverified."
       },
+      "latest_validation_2026_12_03": {
+        "focused_canvas_tests": "13 passed; widget mouse events select and deselect images across 50/100/150/200% zoom, portrait/landscape, scroll offsets, simulated DPR 1.5/2.0; rotation and nonzero CropBox origins refuse explicitly",
+        "save_reopen_workflow": "test_canvas_resize_text_edit_save_as_close_reopen_real_pdf passed: actual image resize, source-line replacement, undo/redo, Save As QAction, close/reopen, pypdf text/image bounds, PDFium render, unchanged original source hash",
+        "qt_screenshot_evidence": "docs/evidence/p3/qt-image-selected.png, qt-image-resized.png, qt-text-selected.png and qt-saved-reopened.png; QWidget captures from Qt integration, not native desktop screenshots",
+        "application_fixes": "Outside-click selection clearing preserves an inside press for drag. MainWindow.close_tab now closes the PDFium renderer before session cleanup removes its Windows-locked working revision.",
+        "reference_shell": "Dark workspace with Read/Edit/Convert/E-Sign mode tabs, tool search and a left rail wired to text/image selection and insertion. Convert/E-Sign explicitly outside MVP. Two-page spread and right comments/bookmarks rail remain unimplemented; visual desktop verification pending.",
+        "native_selection_root_cause": "Selection required a generic extracted text_run match before checking tagged TechnoPDF blocks. The handler now checks tagged added-text placement bounds first; a Qt regression removes generic text runs and still verifies selection/drag. Native retest after this fix is pending because desktop automation clicks fell outside the TechnoPDF window.",
+        "added_text_movement": "Service and real Qt canvas event tests pass for moving a single TechnoPDF-tagged block, including selection when generic text inventory is absent; neighbors/source-authored text remain unchanged; Escape and outside release cancel; undo/redo and Save As/reopen are verified in Qt. Fresh native verification after the hit-test fix is pending.",
+        "full_pytest": "118 passed",
+        "ruff_check": "passed",
+        "ruff_format_check": "passed; 66 files already formatted",
+        "mypy": "passed; 21 source files",
+        "manifest_json": "valid",
+        "diff_check": "passed; expected Windows CRLF notices only",
+        "package_build": "uv build --offline passed after approved cache access; produced dist/technopdf_studio-0.1.0.tar.gz and dist/technopdf_studio-0.1.0-py3-none-any.whl"
+      },
       "source_paths": [
         "crates/edit/src/images.rs::ImageChange::Transform",
         "crates/edit/src/images.rs::ImageChange::Replace",
@@ -806,6 +865,845 @@
         "crates/automation/src/tools.rs",
         "crates/ui-egui/src/canvas/"
       ]
+    }
+  },
+  "platform_extension_proposal": {
+    "status": "approved_for_incremental_product_delivery_2026_12_03",
+    "approval_required_before_implementation": false,
+    "source_revisions": {
+      "pdfcraft": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+      "craft_libs_pinned": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+      "craft_libs_checked_out_head_not_used_as_pinned_source": "1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24"
+    },
+    "source_paths": [
+      "apps/pdfcraft-web/Cargo.toml",
+      "apps/pdfcraft-web/Trunk.toml",
+      "apps/pdfcraft-web/index.html",
+      "apps/pdfcraft-web/src/main.rs",
+      "apps/pdfcraft-web/src/api.rs",
+      "crates/ui-egui/src/chrome.rs",
+      "crates/platform/README.md",
+      "packaging/web/README.md"
+    ],
+    "proposed_destination": [
+      "docs/PLATFORM_ARCHITECTURE.md",
+      "docs/WEB_IMPLEMENTATION_PLAN.md",
+      "docs/API_CONTRACTS.md",
+      "docs/SHARED_DESIGN_SYSTEM.md",
+      "docs/DESKTOP_WEB_PARITY.md",
+      "docs/WEB_SECURITY_MODEL.md",
+      "src/technopdf/api/app.py",
+      "tests/test_api.py",
+      "(future) Angular frontend over the optional FastAPI adapter"
+    ],
+    "implementation_paths": [
+      "design/tokens.json",
+      "scripts/generate_design_tokens.py",
+      "src/technopdf/api/__init__.py",
+      "src/technopdf/api/app.py",
+      "src/technopdf/api/server.py",
+      "src/technopdf/pdf/creation.py::inspect_page_content",
+      "src/technopdf/sessions.py::DocumentSessionManager",
+      "src/technopdf/tools/commands.py::build_session_executor",
+      "src/technopdf/tools/executor.py::ToolExecutor",
+      "tests/test_api.py",
+      "web/public/assets/icons/",
+      "web/src/app/_tokens.scss",
+      "web/src/app/app.config.ts",
+      "web/src/app/app.html",
+      "web/src/app/app.scss",
+      "web/src/app/app.ts",
+      "web/src/app/local-api.service.ts"
+    ],
+    "strategy": "separate_web_presentation_and_transport_reusing_existing_typed_python_executor_without_duplicating_pdf_logic",
+    "implementation_status": "W4_W5_first_web_page_and_text_actions_implemented_e2e_gate_open_2026_12_04",
+    "web_feature_benchmark": {
+      "project": "User-provided PDFCraft web application",
+      "working_tree": "E:/tools/pdfcrafy/pdfcraft",
+      "commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "license": "AGPL-3.0",
+      "source_paths": [
+        "README.md",
+        "src/config/tools.ts",
+        "src/components/studio/PDFStudio.tsx",
+        "src/lib/pdf/processors/",
+        "src/components/tools/",
+        "src/__tests__/lib/pdf/"
+      ],
+      "inventory_observation": "README advertises 90+ tools; inspected working tree has 132 configured slugs, 120 processor files and 122 tool component directories. Inventory is not end-to-end evidence; representative tests cover selected features only.",
+      "architecture_difference": "Reference describes browser-local WASM/pdf-lib processing; TechnoPDF web uses Angular over its shared local Python API and typed executor.",
+      "reuse_boundary": "Read-only product benchmark. No code or assets copied; AGPL-3.0 source is not ported into the Apache-2.0 project.",
+      "parity_status": "not_claimed; use feature categories as staged goals and require TechnoPDF-specific backend, UI and output evidence"
+    },
+    "web_page_action_slice": {
+      "upstream": {
+        "pdfcraft_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+        "craft_libs_commit": "0a6e42b80bfd586aee6ee1144aa98cf1ea37a844",
+        "source_paths": [
+          "crates/organize/src/lib.rs",
+          "crates/automation/src/tools.rs",
+          "crates/edit/src/added.rs",
+          "crates/ui-egui/src/panels/organize_panel.rs"
+        ]
+      },
+      "destinations": [
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "web/src/app/app.scss",
+        "web/src/app/local-api.service.ts",
+        "src/technopdf/api/app.py",
+        "src/technopdf/tools/commands.py"
+      ],
+      "strategy": "web_controls_over_existing_shared_session_executor",
+      "scope": [
+        "insert blank page, duplicate current page, move current page one position, rotate current page by 90 degrees and delete current page",
+        "add WinAnsi text with explicit PDF-point coordinates",
+        "revision-checked undo/redo and session PDF download",
+        "merge 2-8 caller-owned session PDFs in open-tab order into a new session, with expected revisions and aggregate page cap",
+        "extract selected one-based page numbers into a new session with expected source revision"
+      ],
+      "validation": "Angular production build passed (407.90 kB initial bundle; 446.90 kB PDF.js lazy bundle). tests/test_api.py -q: 10 passed; full pytest: 143 passed; Ruff check/format and mypy passed. API tests include merge/extract executor routing, approval/revision checks, reopened output page counts and byte-for-byte source preservation. Browser UI E2E for these actions remains open.",
+      "parity_status": "not_claimed; first action slice only, broader W4/W5 support remains open"
+    },
+    "web_icon_audit": {
+      "destination": "web/src/app/app.ts; web/src/app/app.html",
+      "assets": "web/public/assets/icons/",
+      "finding": "Home referenced missing home.svg and Organize referenced missing layers.svg.",
+      "fix": "Mapped Home to the shipped book-open.svg and Organize to the shipped rows-3.svg.",
+      "validation": "All 12 unique literal and workspace-driven icon references resolve to shipped SVG files; Angular production build passed. Browser screenshot confirmation was unavailable because Chrome was minimized.",
+      "parity_status": "asset path audit passed; screenshot check remains open"
+    },
+    "web_viewer": {
+      "upstream": {
+        "project": "Mozilla PDF.js",
+        "package": "pdfjs-dist@6.5.438",
+        "license": "Apache-2.0",
+        "source_paths": [
+          "web/package.json",
+          "web/package-lock.json"
+        ]
+      },
+      "destinations": [
+        "web/src/app/pdf-viewer.component.ts",
+        "web/src/app/pdf-viewer.component.html",
+        "web/src/app/pdf-viewer.component.scss",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "web/angular.json"
+      ],
+      "strategy": "dependency_replacement_for_browser_pdf_rendering",
+      "scope": [
+        "lazy PDF.js worker rendering with package CMaps, standard fonts, WASM and ICC assets",
+        "single, continuous, two-up and two-up continuous layouts with navigation and zoom",
+        "bounded HiDPI canvas dimensions, two concurrent render tasks, visibility-driven rendering and eight-canvas retention",
+        "disabled XFA and 1,000-page preview cap while preserving original download"
+      ],
+      "validation": "npm run build passed; npm audit --omit=dev reported 0 vulnerabilities; browser/local API E2E on a six-page PDF verified render, continuous scroll/current page, two-up layouts/navigation, zoom, fit and close. Rotation/nonzero-CropBox and varied-DPR browser fixture verification remains open because direct file assignment was unavailable in the browser bridge.",
+      "parity_status": "not_claimed; W3 geometry, DPR, screenshot and automated browser coverage acceptance remains open"
+    },
+    "parity_evidence": "W1 API tests: 8 passed; W2 shell browser-to-local-API connect/create/close verified; W3 reader slice exercised against a six-page PDF; W5 browser E2E verified PDF open, PNG insertion, image transform bounds update, ellipse creation and image/shape object inventory. User-provided AGPL-3.0 PDFCraft repo remains a read-only breadth benchmark. No complete feature parity claim.",
+    "web_reference_catalogue_audit": {
+      "destination": "docs/WEB_FEATURE_PARITY.md",
+      "reference_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "reference_path": "src/config/tools.ts",
+      "entry_count": 132,
+      "strategy": "read_only_catalogue_inventory_mapped_to_current_TechnoPDF_web_reachability",
+      "evidence_limit": "Catalogue status is not source implementation parity; unimplemented statuses remain explicit.",
+      "reuse_boundary": "No AGPL-3.0 code or assets copied."
+    },
+    "web_split_search_extension": {
+      "destinations": [
+        "src/technopdf/api/app.py",
+        "web/src/app/local-api.service.ts",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_api.py",
+        "web/src/app/app.html"
+      ],
+      "strategy": "revision_checked_local_api_routes_over_existing_typed_doc_split_and_text_find_commands",
+      "scope": [
+        "split current owned PDF into up to seven selected ranges, producing new open sessions",
+        "search extracted text in the current owned PDF",
+        "reconnect prompt on API outage or stale bearer token",
+        "export selected pages to plain text download",
+        "export selected pages to 150 DPI PNG images in ZIP with 100-page and 256 MiB output caps"
+      ],
+      "validation": "Full suite: 146 passed; Ruff check/format and mypy passed; Angular production build passed (412.71 kB initial, 446.90 kB lazy PDF.js chunk). API tests verify split/extract PDFs, searched page hits, exported text and PNG ZIP signatures with source preservation. Browser E2E confirms reconnection and existing page mutation; prompt-driven split/search/export browser E2E remains open.",
+      "parity_status": "partial; only the named workflows are wired"
+    },
+    "web_image_shape_slice": {
+      "destinations": [
+        "src/technopdf/api/app.py",
+        "src/technopdf/pdf/creation.py",
+        "src/technopdf/tools/commands.py",
+        "web/src/app/local-api.service.ts",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "web/src/app/app.scss",
+        "tests/test_api.py"
+      ],
+      "strategy": "bounded_raw_image_upload_and_tagged_vector_content_through_revision_checked_shared_session_executor",
+      "scope": [
+        "guard Open PDF until API connection is valid",
+        "upload PNG/JPEG to current page with 64 MiB bound and explicit approval",
+        "add rectangle/ellipse/line vector content tagged in PDF streams",
+        "inspect current-page text, image, link, and TechnoPDF-shape objects",
+        "move/resize/delete image objects only where existing engine handlers accept the structure",
+        "move/resize/delete newly added tagged shapes with valid saved style metadata; older shapes can only be deleted",
+        "show explicit limits for unsupported source-authored objects"
+      ],
+      "validation": "API tests validate image inventory, rendered shape fill, and shape add/move/delete using object handles and expected revision checks. Browser E2E verified upload, image move/resize, shape add/move/delete and refreshed bounds. Full pytest: 150 passed with loopback access; Ruff check/format and mypy (26 files) passed. Angular production build passed (451.18 kB initial total, 446.90 kB lazy PDF.js chunk; Sass budget exceeded by 1.49 kB).",
+      "parity_status": "partial; source-authored arbitrary objects and shape transform/delete are not supported"
+    },
+    "web_reference_studio_shell": {
+      "reference_url": "http://localhost:3000/en/studio/",
+      "destinations": [
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "web/src/app/app.scss",
+        "web/src/styles.scss",
+        "docs/WEB_IMPLEMENTATION_PLAN.md",
+        "docs/WEB_FEATURE_PARITY.md"
+      ],
+      "strategy": "observe_local_reference_ui_and_map_only_existing_supported_workflows_to_a_searchable_toolbox_and_contextual_panels",
+      "scope": [
+        "search and category-filter 21 working local actions with featured/favorite/recent views",
+        "wire workspace navigation to properties, pages, objects, conversion and honest security status panels",
+        "replace browser-native prompt and confirm UI with accessible in-app dialogs"
+      ],
+      "validation": "Live browser confirmed menu create action, workspace panel switching, toolbox favorite filtering, and in-app extract-page input. npm run build passed (443.32 kB initial total, 3.19 kB shared stylesheet, 446.90 kB lazy PDF.js chunk); app.scss warning budget is 13.49 kB vs 12 kB.",
+      "reuse_boundary": "Reference inspected read-only. No AGPL code or assets copied.",
+      "parity_status": "partial; shell and currently supported workflows only; the 132-entry catalogue is not implemented in full"
+    },
+    "web_link_annotation_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/components/studio/PDFStudio.tsx",
+        "src/components/studio/studio-processors.ts",
+        "src/components/studio/tool-options/EditAnnotateToolOptions.tsx"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/creation.py",
+        "src/technopdf/pdf/operations.py",
+        "src/technopdf/tools/commands.py",
+        "src/technopdf/api/app.py",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "web/src/app/local-api.service.ts",
+        "web/src/app/pdf-viewer.component.ts",
+        "web/src/app/pdf-viewer.component.html",
+        "web/src/app/pdf-viewer.component.scss",
+        "tests/test_api.py"
+      ],
+      "strategy": "clean_room_standard_pdf_link_annotations_via_revision_checked_shared_session_executor",
+      "scope": [
+        "insert bounded HTTP, HTTPS, or mailto URI link annotations",
+        "list safe URI links in the current-page object inventory",
+        "preserve supported URI link annotations across subsequent TechnoPDF rewrites",
+        "display safe external link rectangles as focusable PDF.js viewer overlays",
+        "refuse JavaScript, named, and non-link annotation actions"
+      ],
+      "validation": "Full suite: 150 passed including URI insertion, object inventory, javascript refusal, and preservation through subsequent text mutation; Ruff check/format and mypy pass; Angular production build passes. Browser E2E verified link creation/listing and the focusable overlay href and target.",
+      "reuse_boundary": "PDFCraft source is read-only and AGPL-3.0. Workflow/UI expectations were inspected; no source code or assets copied.",
+      "parity_status": "partial; hyperlink placement/viewing added, while hit-target gestures, link edit/remove, and broader edit-pdf functionality remain unsupported"
+    },
+    "web_page_number_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::page-numbers",
+        "src/components/studio/PDFStudio.tsx",
+        "src/components/studio/tool-options/EditAnnotateToolOptions.tsx"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/creation.py::add_page_numbers",
+        "src/technopdf/tools/commands.py::page_numbers_add",
+        "src/technopdf/api/app.py",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_creation.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "clean_room_centered_tagged_text_overlays_via_single_revision_shared_executor_operation",
+      "scope": [
+        "add sequential number labels to all selected pages in one atomic rewrite",
+        "custom start number, prefix and suffix",
+        "fixed centered-bottom Helvetica placement"
+      ],
+      "validation": "Service and focused API tests pass; API verifies approval, one revision, downloaded output reopen and extracted labels. Browser E2E applied Page 4 demo and verified the refreshed tagged-text object inventory and bounds. Full pytest: 153 passed; Ruff, mypy and Angular production build pass.",
+      "reuse_boundary": "Reference catalogue/options read for workflow only; no AGPL-3.0 code or assets copied.",
+      "parity_status": "partial; all-pages, fixed-style labels on supported simple page coordinates; no page-range styling or preview"
+    },
+    "web_images_to_pdf_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::jpg-to-pdf,image-to-pdf,png-to-pdf",
+        "src/lib/pdf/processors/image-to-pdf.ts",
+        "src/components/tools/image-to-pdf/ImageToPDFTool.tsx"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/creation.py::create_image_pdf",
+        "src/technopdf/tools/commands.py::doc_create_images",
+        "src/technopdf/api/app.py::POST /api/v1/documents/from-images",
+        "web/src/app/local-api.service.ts",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_creation.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "clean_room_multipart_png_jpeg_upload_to_shared_typed_file_executor_with_bounded_page_geometry",
+      "scope": [
+        "multiple PNG/JPEG/WebP/BMP/TIFF files, one output page per image in selection order",
+        "fit/A3/A4/A5/Letter/Legal page size, auto/portrait/landscape orientation, margin, DPI and scale-to-fit",
+        "upload count, per-file and aggregate byte caps, image signature/decode validation, managed temporary files and explicit approval"
+      ],
+      "validation": "Full pytest: 160 passed; Ruff check/format and mypy (26 files) passed; Angular production build passed. Browser E2E created and rendered a two-page PNG PDF and a three-page WebP/BMP/TIFF PDF. uv lock --check confirms 109 resolved packages including FastAPI and optional web dependencies.",
+      "reuse_boundary": "Reference inspected read-only at the pinned commit. No AGPL-3.0 source code or assets copied.",
+      "parity_status": "partial; SVG/HEIC, batch PDF mode, drag reorder and advanced options remain unsupported"
+    },
+    "web_reverse_pages_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::reverse-pages",
+        "src/components/studio/studio-processors.ts::reverse-pages",
+        "src/lib/pdf/processors/reverse.ts::ReversePagesPDFProcessor"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/operations.py::reorder_pages",
+        "src/technopdf/tools/commands.py::page_move",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/page_move",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_api.py::test_api_reorders_pages_in_reverse_order_transactionally"
+      ],
+      "strategy": "reverse_one_based_page_order_through_existing_approved_revision_checked_executor_command",
+      "scope": [
+        "reverse all pages in one open document after in-app confirmation",
+        "keep viewer selection aligned to the selected page contents"
+      ],
+      "validation": "API integration test verifies approval, revision increment, downloaded/reopened text order and original-file preservation. Browser E2E verified the toolbox action and confirmation and showed the viewer on page 3 of 3 after reversing a three-page source. Full pytest: 161 passed; Ruff, format and mypy passed; Angular production build passed.",
+      "reuse_boundary": "Reference inspected read-only at the pinned commit; no AGPL-3.0 code or assets copied.",
+      "parity_status": "partial; no batch input or separate output-file naming"
+    },
+    "web_selected_page_rotation": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::rotate-pdf,rotate-custom",
+        "src/components/studio/studio-processors.ts::rotate-pdf",
+        "src/lib/pdf/processors/rotate.ts::RotatePDFProcessor",
+        "src/components/studio/tool-options/OrganizeToolOptions.tsx::rotate-custom"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/operations.py::rotate_pages",
+        "src/technopdf/tools/commands.py::page_rotate",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/page_rotate",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_api.py::test_api_rotates_selected_pages_with_standard_angles"
+      ],
+      "strategy": "selected_one_based_page_ranges_and_quarter_turns_through_existing_revision_checked_executor",
+      "scope": [
+        "selected unique page lists/ranges",
+        "clockwise and counterclockwise 90/180/270 degree rotations"
+      ],
+      "validation": "API test verifies missing approval refusal, one revision, selected-page rotations, unchanged extracted text and original-byte preservation after download. Browser E2E selected pages 1 and 3, applied -90 degrees and observed success with no viewer errors. Focused Python tests, mypy and Angular production build passed.",
+      "reuse_boundary": "Reference inspected read-only at the pinned commit; no AGPL-3.0 code or assets copied.",
+      "parity_status": "partial; arbitrary-angle page embedding, reset-to-zero, per-page angle maps and batch file processing remain unsupported"
+    },
+    "web_pdf_to_image_formats": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::pdf-to-jpg,pdf-to-png,pdf-to-webp,pdf-to-bmp,pdf-to-tiff",
+        "src/lib/pdf/processors/pdf-to-image.ts",
+        "src/lib/pdf/processors/pdf-to-tiff.ts",
+        "src/components/tools/pdf-to-image/PDFToImageTool.tsx"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/export.py::ImageFormat,export_page_images",
+        "src/technopdf/tools/commands.py::page_export_image",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/export-images",
+        "web/src/app/local-api.service.ts",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_text_export.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "serialize_pdfium_page_renders_to_selected_pillow_raster_formats_in_bounded_zip_output",
+      "scope": [
+        "PNG, JPEG, WebP, BMP and TIFF exports for selected pages",
+        "36 to 600 DPI and 1 to 100 quality for JPEG/WebP",
+        "one stable, one-based output image per page, with API ZIP and aggregate byte caps"
+      ],
+      "validation": "Engine and API tests decoded all five output formats and verified ZIP responses. Browser E2E exported two pages to WebP at 150 DPI/quality 92, downloaded the ZIP and independently decoded both 1275x1651 images. Full pytest: 165 passed; Ruff check/format, mypy (26 files), uv lock --check and manifest JSON validation passed; Angular production build passed with existing Sass budget warning (13.49 kB vs 12 kB).",
+      "reuse_boundary": "Reference processors/options inspected read-only at pinned commit; no AGPL-3.0 source or assets copied.",
+      "parity_status": "partial; no multi-page TIFF, grayscale/monochrome, TIFF compression choices, montage layouts or other advanced settings"
+    },
+    "web_add_header_footer_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::header-footer",
+        "src/components/studio/StudioToolDrawer.tsx::header-footer controls",
+        "src/components/studio/studio-processors.ts::header-footer dispatch",
+        "src/lib/pdf/processors/header-footer.ts::HeaderFooterProcessor"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/creation.py::add_header_footer",
+        "src/technopdf/tools/commands.py::header_footer_add",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/header_footer_add",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_creation.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "clean_room_six_position_text_overlay_via_approved_revision_checked_shared_executor",
+      "scope": [
+        "selected one-based pages; left, center, right header and footer text slots",
+        "Helvetica font size, 30-point default margin, optional first-page skip",
+        "{page}, {total}, {date} placeholder substitution and WinAnsi validation"
+      ],
+      "validation": "Engine/API tests verify text extraction, {page}/{total} expansion, cover-page skip, approval, revision, downloaded PDF reopening and source preservation. Browser E2E connected to the local API, created a two-page document, entered header/footer values and page range, enabled cover skip, and observed the success state. Full repository gates recorded in docs/STATUS.md.",
+      "reuse_boundary": "Reference source inspected read-only; no AGPL-3.0 source or assets copied.",
+      "parity_status": "partial; custom font/color, image headers/footers, and independent per-page layout controls are not implemented"
+    },
+    "web_invert_colors_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::invert-colors",
+        "src/components/studio/studio-processors.ts::invert-colors dispatch",
+        "src/lib/pdf/processors/invert-colors.ts::InvertColorsProcessor.process"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/creation.py::invert_page_colors",
+        "src/technopdf/tools/commands.py::invert_colors",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/invert_colors",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_creation.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "bounded_pdfium_page_rasterization_pillow_rgb_inversion_and_selected_page_xobject_replacement",
+      "scope": [
+        "selected one-based pages; finite 0.5..3 pixels-per-point render scale",
+        "retain unselected pages and order; selected pages normalized to displayed dimensions",
+        "approval-gated warning that selected pages lose searchable/vector content"
+      ],
+      "validation": "Engine/API tests verify image pixels, selected/unselected page behavior, text retention on untouched pages, rotation/CropBox display geometry, approval, revision and downloaded PDF reopen. Browser E2E inverted a blank page and visibly confirmed black output with no console errors. Full pytest: 206 passed; Ruff check/format, mypy (26 files), manifest validation and Angular production build passed with the existing Sass warning; details in docs/STATUS.md.",
+      "reuse_boundary": "Reference source inspected read-only; no AGPL-3.0 code or assets copied.",
+      "parity_status": "partial; selected pages are permanently rasterized; forms/annotations/signatures/unsafe catalog structures are refused; render limited to 100 pages, 25MP per page and 80MP total. Reference drops unselected pages when a subset is passed."
+    },
+    "web_add_page_background_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::background-color",
+        "src/components/studio/StudioToolDrawer.tsx::defaultOptions(background-color)",
+        "src/components/studio/studio-processors.ts::background-color dispatch",
+        "src/lib/pdf/processors/background-color.ts::BackgroundColorProcessor.process"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/creation.py::add_page_background",
+        "src/technopdf/tools/commands.py::background_add",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/background_add",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_creation.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "clean_room_prepended_pdf_fill_with_extgstate_alpha_through_shared_revision_checked_executor",
+      "scope": [
+        "selected one-based pages; validated RGB channels and 0..1 opacity",
+        "insert fill stream before original page content while retaining vector/text content",
+        "refuse nonzero rotation and non-default CropBox coordinates"
+      ],
+      "validation": "Engine/API tests verify stream order, selected-page output, alpha state, PDFium rendering, approval, revision, downloaded/reopened PDF and original-byte preservation. Browser E2E applied opaque red to a blank PDF and confirmed the red PDF.js page with no console errors. Full pytest: 203 passed; Ruff check/format, mypy (26 files), manifest JSON validation and Angular production build passed with the existing Sass budget warning; details in docs/STATUS.md.",
+      "reuse_boundary": "Reference source inspected read-only; no AGPL-3.0 source or assets copied.",
+      "parity_status": "partial; opaque page artwork remains above the fill, no per-page colors or replace-white removal, and rotated/cropped coordinates are unsupported"
+    },
+    "web_add_preset_stamps_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::add-stamps",
+        "src/components/studio/StudioToolDrawer.tsx::add-stamps options",
+        "src/components/studio/studio-processors.ts::add-stamps dispatch",
+        "src/lib/pdf/processors/stamps.ts::StampsProcessor.process"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/creation.py::add_preset_stamps",
+        "src/technopdf/tools/commands.py::stamp_add",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/stamp_add",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_creation.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "clean_room_printable_preset_stamp_content_overlay_through_approval_gated_session_executor",
+      "scope": [
+        "CONFIDENTIAL, APPROVED, DRAFT, URGENT, FINAL and VOID text presets with reference-inspired colors",
+        "selected one-based page lists; center, top-right and bottom-right placement; opacity 0..1",
+        "tagged Helvetica Bold border/text content with standard PDF graphics-state opacity"
+      ],
+      "validation": "Engine/API tests verify output extraction, selected-page targeting, border placement, opacity, approval, revision, downloaded PDF reopening and source-byte preservation. Browser E2E and repository-wide quality gates recorded in docs/STATUS.md.",
+      "reuse_boundary": "Reference source inspected read-only; no AGPL-3.0 source or assets copied.",
+      "parity_status": "partial; uploaded image stamps, arbitrary drag placement, rotation and custom dimensions are unavailable; reference Studio drawer/processor option schema currently disagrees"
+    },
+    "web_add_text_watermark_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::add-watermark",
+        "src/lib/pdf/processors/watermark.ts::WatermarkProcessor.process",
+        "src/components/studio/studio-processors.ts::add-watermark dispatch"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/creation.py::add_text_watermark",
+        "src/technopdf/tools/commands.py::watermark_add",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/watermark_add",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_creation.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "typed_approval_gated_text_content_overlay_with_extgstate_alpha_and_selected_page_set",
+      "scope": [
+        "centered WinAnsi text watermark over selected one-based pages",
+        "UI controls for page ranges, opacity, rotation, font size and hex RGB color",
+        "revision-checked session command that retains source bytes"
+      ],
+      "validation": "Engine/API tests reopened output and verified selected-page mark text, ExtGState opacity, rotation, source-byte preservation, invalid-option refusal, approval and revision. Browser E2E created a two-page PDF and placed TEST MARK on page 2 only at 60% opacity, 0 degrees, 24 pt and red; success and rendered text were observed. Full pytest: 194 passed; Ruff check/format, mypy (26 files), and Angular production build passed with Sass warning (13.49 kB vs 12 kB).",
+      "reuse_boundary": "Reference config and processor inspected read-only at pinned commit; no AGPL-3.0 source or assets copied.",
+      "parity_status": "partial; image watermark, tiling, custom position, flattening and CJK font embedding are unsupported"
+    },
+    "web_remove_annotations_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::remove-annotations",
+        "src/lib/pdf/processors/remove-annotations.ts::RemoveAnnotationsProcessor.process",
+        "src/components/studio/tool-options/EditAnnotateToolOptions.tsx::remove-annotations options",
+        "src/components/studio/studio-processors.ts::remove-annotations dispatch"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/operations.py::remove_pdf_annotations,_ensure_safe_rewrite",
+        "src/technopdf/tools/commands.py::annotations_remove",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/annotations_remove",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_operations.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "typed_approval_gated_pypdf_rewrite_dropping_all_page_annotation_arrays",
+      "scope": [
+        "remove all annotation objects from every page, including URI links",
+        "retain page content streams and the original source file",
+        "revision-checked session command and explicit user confirmation"
+      ],
+      "validation": "Engine/API tests verified comment and URI-link removal, retained page content and page count, source-byte preservation, approval and revision checks. Browser E2E inserted https://example.com through the link editor, removed annotations through the live Toolbox and observed success with the link overlay gone. Full pytest: 188 passed; Ruff check/format, mypy (26 files), and Angular production build passed with existing Sass warning (13.49 kB vs 12 kB).",
+      "reuse_boundary": "Reference processor, config and Studio controls inspected read-only at pinned commit; no AGPL-3.0 source or assets copied.",
+      "parity_status": "partial; global removal only, no page/category selection; painted page content remains; signed, form-bearing and unsupported structures are refused"
+    },
+    "web_add_pdf_bookmark_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::bookmark",
+        "src/lib/pdf/processors/bookmark.ts::BookmarkProcessor.addBookmarks",
+        "src/components/studio/tool-options/OrganizeToolOptions.tsx::bookmark title/page controls",
+        "src/components/studio/studio-processors.ts::bookmark dispatch"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/operations.py::add_pdf_bookmark",
+        "src/technopdf/tools/commands.py::bookmark_add",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/bookmark_add",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_operations.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "typed_approval_gated_pypdf_standard_outline_item_addition_through_shared_transactional_rewrite",
+      "scope": [
+        "add one titled PDF outline entry at a validated one-based page",
+        "revision-checked session command and explicit user confirmation",
+        "preserve original file and refuse documents with existing outlines or unsupported structures"
+      ],
+      "validation": "Engine/API tests verified reopened outline title and destination, page counts, source-byte preservation, invalid target refusal, existing-outline refusal, missing-approval refusal and one revision. Browser E2E created a blank PDF, added Browser E2E Bookmark to page 1 and observed the success state. Full pytest: 186 passed; Ruff check/format, mypy (26 files), and Angular production build passed with the existing Sass warning (13.49 kB vs 12 kB).",
+      "reuse_boundary": "Reference processor and Studio controls inspected read-only at pinned commit; no AGPL-3.0 source or assets copied.",
+      "parity_status": "partial; add only—no edit, import, delete, extract or nested outlines; existing outlines and unsupported structures are refused"
+    },
+    "web_remove_blank_pages_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::remove-blank-pages",
+        "src/lib/pdf/processors/remove-blank-pages.ts::RemoveBlankPagesProcessor.isPageBlank",
+        "src/components/studio/tool-options/EditAnnotateToolOptions.tsx::remove-blank-pages options",
+        "src/components/studio/studio-processors.ts::remove-blank-pages dispatch"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/operations.py::remove_blank_pages",
+        "src/technopdf/tools/commands.py::remove_blank_pages",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/remove_blank_pages",
+        "src/technopdf/pdf/render.py::PdfiumRenderer.render_thumbnail",
+        "web/src/app/app.ts",
+        "tests/test_operations.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "bounded_pdfium_thumbnail_render_grayscale_shannon_entropy_source_threshold_mapping_then_safe_page_rewrite",
+      "scope": [
+        "analyze each page using bounded 512-pixel thumbnails and source formula max(0.01, (100-threshold)*0.02)",
+        "threshold configurable from 90 through 99.9 with PDFCraft's default of 99",
+        "remove matching pages via shared safe rewrite, explicit approval and revision checks",
+        "refuse to remove every page and retain source bytes"
+      ],
+      "validation": "Engine/API tests verified blank-page removal, retained searchable page content, all-blank refusal, threshold validation, source-byte preservation, missing-approval refusal and one API revision. Browser E2E removed one blank page from a two-page upload and observed Page 1 of 1 and the removal count. Full pytest: 183 passed; Ruff check/format, mypy (26 files), and Angular production build passed with existing Sass warning (13.49 kB vs 12 kB).",
+      "reuse_boundary": "Reference algorithm inspected read-only at pinned commit; no AGPL-3.0 code or assets copied.",
+      "parity_status": "partial; no candidate review, scan-range or margin filters; sparse/light scans may be mistaken for blank pages; session undo only"
+    },
+    "web_remove_metadata_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::remove-metadata",
+        "src/lib/pdf/processors/remove-metadata.ts::RemoveMetadataProcessor",
+        "src/components/tools/remove-metadata/RemoveMetadataTool.tsx",
+        "src/components/studio/StudioToolDrawer.tsx::remove-metadata options",
+        "src/components/studio/studio-processors.ts::remove-metadata dispatch"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/operations.py::remove_pdf_metadata",
+        "src/technopdf/tools/commands.py::metadata_remove",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/metadata_remove",
+        "web/src/app/local-api.service.ts",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_operations.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "approval_gated_typed_pypdf_rewrite_selectively_removing_info_fields_and_catalog_xmp",
+      "scope": [
+        "selectively remove Title, Author, Subject, Keywords, Creator, Producer, CreationDate and ModDate",
+        "optionally remove catalog XMP and preserve all PDF pages",
+        "revision-checked shared executor command with explicit confirmation and source-file preservation",
+        "refuse signed, form-bearing and other unsupported structures under the shared rewrite policy"
+      ],
+      "validation": "Engine/API tests verified Info fields and catalog XMP removal, page retention, missing-approval refusal, one revision, downloadable/reopened output and unchanged source bytes. Browser E2E wrote recognizable metadata, removed selected fields in Properties and observed empty standard metadata values at revision 2. Full pytest: 180 passed; Ruff check/format, mypy (26 files), and Angular production build passed with the existing Sass warning (13.49 kB vs 12 kB).",
+      "reuse_boundary": "Reference source inspected read-only at pinned commit; no AGPL-3.0 source or assets copied.",
+      "parity_status": "partial; content streams, attachments, annotations and other embedded metadata are not scrubbed; upstream date controls do not clear dates, while this implementation does"
+    },
+    "web_edit_metadata_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::edit-metadata",
+        "src/lib/pdf/processors/edit-metadata.ts::EditableMetadata,EditMetadataPDFProcessor",
+        "src/components/studio/StudioToolDrawer.tsx::edit-metadata fields",
+        "src/components/studio/studio-processors.ts::edit-metadata dispatch"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/operations.py::edit_pdf_metadata",
+        "src/technopdf/tools/commands.py::metadata_set",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/metadata_set",
+        "web/src/app/local-api.service.ts",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_operations.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "typed_approval_gated_pypdf_info_dictionary_rewrite_through_transactional_shared_session",
+      "scope": [
+        "edit title, author, subject, keywords, creator and producer",
+        "preserve unspecified Info fields and update ModDate",
+        "revision-checked command with explicit confirmation and original-file preservation"
+      ],
+      "validation": "Engine/API tests verify field updates, preservation of unspecified fields, ModDate, missing-approval refusal, one revision, downloaded/reopened metadata and unchanged source bytes. Browser E2E saved title and keywords on a blank PDF; reloaded values and ModDate appeared in the metadata report. Full pytest: 178 passed; Ruff check/format, mypy (26 files) and Angular production build passed with Sass warning (13.49 kB vs 12 kB).",
+      "reuse_boundary": "Reference source inspected read-only; no AGPL-3.0 code or assets copied.",
+      "parity_status": "partial; XMP/custom metadata and signed/form/unsupported PDF structures are not supported"
+    },
+    "web_view_metadata_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::view-metadata",
+        "src/components/studio/StudioToolDrawer.tsx::defaultOptions(view-metadata)",
+        "src/components/studio/studio-processors.ts::view-metadata dispatch",
+        "src/lib/pdf/processors/edit-metadata.ts::EditMetadataPDFProcessor"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/operations.py::DocumentInspection,inspect_pdf",
+        "src/technopdf/api/app.py::GET /api/v1/documents/{document_id}/metadata",
+        "web/src/app/local-api.service.ts::getMetadata",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_operations.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "read_only_standard_pdf_info_and_page_geometry_report_over_shared_inspection_adapter",
+      "scope": [
+        "title, author, subject, creator, producer, keywords and creation/modification dates",
+        "PDF version, byte size, encryption/signature status and per-page dimensions/rotation",
+        "Properties panel rendering and JSON report download without changing the session revision"
+      ],
+      "validation": "Engine/API tests verify metadata fields, page geometry and unchanged session revision. Browser E2E displayed the PDF version, size, page geometry and status fields and reported JSON download success. Full pytest: 176 passed; Ruff check/format, mypy (26 files), and Angular production build passed with Sass budget warning (13.49 kB vs 12 kB). The user-run reference's Apply action was observed failing with Metadata object is required and its drawer page count disagreed with PDF.js.",
+      "reuse_boundary": "Reference read-only at the pinned commit; no AGPL-3.0 source or assets copied.",
+      "parity_status": "partial; XMP/custom metadata and encrypted-document metadata are not exposed"
+    },
+    "web_crop_margins_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::crop-pdf",
+        "src/lib/pdf/processors/crop.ts::CropProcessor.performMetadataCrop",
+        "src/components/studio/StudioToolDrawer.tsx::crop-pdf margin controls",
+        "src/components/studio/studio-processors.ts::crop-pdf"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/operations.py::crop_pages",
+        "src/technopdf/tools/commands.py::page_crop",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/page_crop",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_operations.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "clean_room_margin_cropbox_adjustment_through_shared_revision_checked_executor",
+      "scope": [
+        "validated top/bottom/left/right margins in PDF points for selected one-based pages",
+        "current-page or all-pages UI workflow with executor approval",
+        "preserve MediaBox and content streams; refuse rotated pages and zero-area crop boxes"
+      ],
+      "validation": "Operation tests verify asymmetric CropBox margins, unchanged MediaBox/content/source, rotated-page refusal and zero-area refusal; API test verifies approval and downloaded/reopened output; browser E2E applied 20-point margins and observed modified state. Full pytest: 174 passed; Ruff check/format, mypy and Angular production build passed with existing Sass budget warning (13.49 kB vs 12 kB).",
+      "reuse_boundary": "PDFCraft source inspected read-only at pinned commit; no AGPL-3.0 code or assets copied.",
+      "parity_status": "partial; visual crop rectangle selection, independent crop per page, presets and destructive rasterization remain unsupported"
+    },
+    "web_divide_pages_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::divide-pages",
+        "src/lib/pdf/processors/divide.ts::DividePagesPDFProcessor",
+        "src/components/tools/divide/DividePagesTool.tsx",
+        "src/components/studio/studio-processors.ts::divide-pages"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/operations.py::divide_pages",
+        "src/technopdf/tools/commands.py::page_divide",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/page_divide",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_operations.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "revision_checked_pypdf_page_clones_with_section_media_and_crop_boxes_preserving_vector_content",
+      "scope": [
+        "vertical and horizontal halves, 2x2 and 3x3 grids in top-left to bottom-right reading order",
+        "bounded output page count, explicit confirmation, typed arguments and shared session executor",
+        "refuse rotated pages and mismatched CropBox/MediaBox until coordinate remapping is implemented"
+      ],
+      "validation": "Four operation cases passed for page counts, searchable vector text, matching section boxes and source preservation; approval-gated API test passed for 2x2 output, revision count and downloaded/reopened PDF. Angular production build passed with existing Sass budget warning (13.49 kB vs 12 kB).",
+      "reuse_boundary": "Reference processor, toolbox and studio dispatch inspected read-only; no AGPL-3.0 source or assets copied.",
+      "parity_status": "partial; output is applied in-place to one open PDF; rotated or non-default crop/media boxes, batch inputs and independent file download are not supported"
+    },
+    "web_compress_pdf_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::compress-pdf",
+        "src/lib/pdf/processors/compress.ts::CompressPDFProcessor.process",
+        "src/lib/pdf/processors/compress.ts::CompressPDFProcessor.compressWithCondense",
+        "src/components/studio/StudioToolDrawer.tsx::compress-pdf options",
+        "src/components/studio/studio-processors.ts::compress-pdf dispatch"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/operations.py::compress_pdf",
+        "src/technopdf/tools/commands.py::pdf_compress",
+        "src/technopdf/api/app.py::POST /api/v1/documents/{document_id}/commands/pdf_compress",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_operations.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "revision_checked_qpdf_job_recompression_and_optional_image_optimization_using_pikepdf",
+      "scope": [
+        "qpdf stream compression and duplicate-object cleanup",
+        "low/medium/high JPEG quality for eligible images, optional image optimization and optional Info/XMP removal",
+        "preserve vector text/searchable content; local approved-root session mutation and undo",
+        "strict page-count/output validation, atomic publication, and refuse signed/forms/unsupported structures"
+      ],
+      "validation": "Full pytest: 210 passed, including compressed output reopened/rendered, vector text and metadata preserved by default, low-quality embedded image optimization reduced a generated image-heavy fixture, optional Info/XMP removal, original bytes preserved, invalid quality rejected, API approval/revision verified. Ruff check/format, mypy (26 files), uv lock --check, manifest and git diff checks passed. Browser E2E set low image quality and metadata removal; request body was {quality: low, optimize_images: true, remove_metadata: true}, returned HTTP 200 and displayed completion; zero browser console errors. Angular build passed (491.28 kB initial bundle; 446.90 kB PDF.js chunk) with Sass budget warning (13.49 kB vs 12 kB).",
+      "reuse_boundary": "PDFCraft source inspected read-only at pinned commit; no AGPL-3.0 code or assets copied.",
+      "parity_status": "partial; qpdf does not implement source DPI-target resampling or the optional Photon rasterization mode; image compression is lossy and size reduction is not guaranteed"
+    },
+    "web_pdf_to_greyscale_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::pdf-to-greyscale",
+        "src/lib/pdf/processors/pdf-to-greyscale.ts::PDFToGreyscaleProcessor",
+        "src/components/tools/pdf-to-greyscale/PDFToGreyscaleTool.tsx",
+        "src/components/studio/studio-processors.ts::pdf-to-greyscale dispatch"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/creation.py::convert_pages_to_grayscale",
+        "src/technopdf/tools/commands.py::pdf_grayscale",
+        "src/technopdf/api/app.py::pdf_grayscale command route",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_creation.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "bounded_pdfium_render_with_pillow_rec709_average_or_lightness_grayscale_then_safe_page_rewrite",
+      "scope": [
+        "one-based optional page selection; empty selection processes all pages",
+        "luminosity, average and lightness formulas aligned with reference controls",
+        "render scale 1, 2 or 3 pixels per point",
+        "preserve page count/order and untouched pages; normalize converted page display boxes",
+        "warn that converted pages are raster images and no longer searchable"
+      ],
+      "validation": "Engine tests verify exact method pixels on solid-color pages, selected-page-only behavior, unselected page pixel preservation, all-page selection, rotation normalization, invalid controls and source-byte preservation. API test verifies missing-approval refusal, one revision and reopened image output. Browser E2E created a blank PDF, submitted the grayscale workflow through its prompts, received HTTP 200 from pdf_grayscale and observed the success status; browser console reported zero errors. Full pytest: 215 passed; Ruff check/format, mypy (26 files), manifest JSON parse, git diff --check and Angular production build passed; Sass budget warning remains 13.49 kB vs 12 kB.",
+      "reuse_boundary": "Reference implementation and controls inspected read-only; no AGPL-3.0 source or assets copied.",
+      "parity_status": "partial; converted pages are rasterized; bounded dimensions/pages apply; unsupported signed/form/catalog structures are refused"
+    },
+    "web_form_filler_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/config/tools.ts::form-filler",
+        "src/lib/pdf/processors/form-filler.ts::FormFillerProcessor",
+        "src/components/tools/form-filler/FormFillerTool.tsx"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/forms.py::list_form_fields/fill_form_fields",
+        "src/technopdf/tools/commands.py::pdf_form_fields/pdf_form_fill",
+        "src/technopdf/api/app.py::typed session commands",
+        "web/src/app/app.ts",
+        "web/src/app/app.html",
+        "tests/test_forms.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "source_guided_conversion_using_pypdf_acroform_field_tree_and_widget_appearance_updates",
+      "scope": [
+        "inspect bounded standard AcroForm fields without mutation",
+        "fill text, checkbox, radio and single-choice dropdown values",
+        "generate and retain widget appearance streams",
+        "keep revision history and require explicit approval for changes",
+        "never execute embedded PDF JavaScript"
+      ],
+      "validation": "Form tests verify field discovery, values and options, text/checkbox/radio/dropdown updates, generated appearances, widget state, source preservation, XFA refusal, invalid field/value refusal and shared executor approval/revision. API test verifies read-only field listing, missing-approval refusal, one revision and downloaded/reopened filled values. Browser E2E uploaded a four-field PDF, filled all four controls, observed API HTTP 200/revision 1 and the UI success status; PDF.js visibly rendered changed text and a dropdown value; browser console had zero errors. Full regression and static checks pending.",
+      "reuse_boundary": "Reference processor, UI and catalogue inspected read-only at the pinned web commit; no AGPL-3.0 code or assets copied.",
+      "parity_status": "partial; XFA, signature widgets, JavaScript/actions, calculations, rich text, password/file-select fields, list boxes, flattening and unsupported annotations are refused or unavailable"
+    },
+    "web_sticky_note_annotation_workflow": {
+      "source_commit": "a99a52d60f5a9c30ba0f5c0d8d8fc1b69ecb6793",
+      "source_paths": [
+        "src/components/tools/edit-pdf/LegacyAnnotatorTool.tsx::note annotation tool",
+        "src/components/studio/tool-options/EditAnnotateToolOptions.tsx::annotation tool settings",
+        "src/config/tools.ts::edit-pdf"
+      ],
+      "destinations": [
+        "src/technopdf/pdf/creation.py::add_sticky_note_to_page",
+        "src/technopdf/pdf/operations.py::_ensure_safe_rewrite",
+        "src/technopdf/tools/commands.py::sticky_note_add",
+        "web/src/app/app.ts::addStickyNote",
+        "web/src/app/pdf-viewer.component.ts::loadPageAnnotations",
+        "web/src/app/pdf-viewer.component.html",
+        "tests/test_creation.py",
+        "tests/test_api.py"
+      ],
+      "strategy": "clean_room_pdf_text_annotation_with_approved_revision_checked_session_mutation_and_pdfjs_note_overlay",
+      "scope": [
+        "add a standard PDF /Text sticky note at one-based page coordinates",
+        "show existing standalone text-note contents through an accessible canvas overlay",
+        "preserve and display safe standalone text notes and external URI links through supported rewrites",
+        "refuse actionable, popup, threaded or unsupported annotation structures"
+      ],
+      "validation": "Two focused engine tests passed for serialization, placement, validation and rewrite preservation. Angular production build passed. API TestClient could not initialize its Windows asyncio loopback socket pair in this restricted runner; the live Studio reached the note request but the pre-existing port-8817 server returned command_not_found and its tool list lacked sticky_note_add, confirming it must be restarted from this checkout before browser E2E can complete.",
+      "reuse_boundary": "Reference UI inspected read-only at the pinned web commit; no AGPL-3.0 code or assets copied.",
+      "parity_status": "partial; point-coordinate placement and plain text notes are supported; drag placement, replies, rich appearance, and annotation editing/deletion are unavailable"
     }
   }
 }

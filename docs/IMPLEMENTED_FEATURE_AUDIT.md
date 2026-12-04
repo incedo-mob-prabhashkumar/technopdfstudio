@@ -1,6 +1,6 @@
 # Implemented feature audit
 
-Date: 2026-11-30
+Date: 2026-12-03
 Scope: every feature currently represented as implemented in the revised native-editor roadmap. This audit checks Python service, executor, native UI, automated tests, and native Windows evidence as separate links. It does not claim parity with PDFCraft.
 
 ## Evidence labels
@@ -32,9 +32,20 @@ Scope: every feature currently represented as implemented in the revised native-
 | Image rotate and replace; arbitrary object editing | Pinned `crates/edit/src/images.rs::ImageChange::{Transform,Replace}`, `change_image`, `turn_by_degrees`, and replacement tests in `crates/edit/src/tests.rs` | Selected isolated raster draw can be rotated or replaced with bounded PNG/JPEG while preserving its placement. Replacement adds a new resource and rewrites only the selected draw; Form XObjects and combined/ambiguous draws refuse | `tests/test_creation.py::test_selected_image_replacement_keeps_placement_and_is_revision_bound`; `tests/test_ui.py::test_selected_image_replacement_dialog_routes_through_session_executor` exercise executor, real-PDF Qt selection/file-picker route, cancel-free success, output render color, placement, retained text, undo/redo and source preservation | **Partial; image replacement service/executor/UI tested offscreen; native Windows E2E and broader object editing missing** |
 | Annotations, forms, signing, redaction, conversion, release packaging | Later roadmap source groups under `annot`, `forms`, `sign`, `redact`, conversion/export crates | Not implemented as complete features in current Python roadmap work | No complete workflows | **Missing; P4–P8 not started** |
 
+## MVP acceptance matrix (P0–P3)
+
+| MVP area | Acceptance evidence | Native Windows evidence | Status |
+|---|---|---|---|
+| P0 viewer, organization, merge/split/extract, search and exports | Existing real-PDF service/session/UI tests; native actions and independent outputs recorded in `docs/E2E_TEST_REPORT.md` | Representative actions passed on 2026-11-30; no broad rerun in this P3 recovery | Complete as recorded for exposed MVP actions |
+| P1 blank creation, page insertion/duplication, history, Save As | Existing operation/session/UI tests; native creation and reopen evidence in E2E report | Passed on 2026-11-30 for Letter creation and page insert/duplicate/undo/redo/save/reopen | Complete within stated limits |
+| P2 plain-text/image creation and insertion | Existing real-PDF tests for CP1252/Helvetica and bounded PNG/JPEG; native create/add/save/reopen evidence | Passed on 2026-11-30 for representative text and PNG workflows | Complete within stated limits |
+| P3 image/text selection and edits, undo/redo, Save As/reopen | `test_canvas_drag_moves_added_text_with_preview_cancel_history_and_save_reopen` exercises tagged text block mouse press/move/release, preview, commit, cancellation, undo/redo, zoomed drag, Save As, close/reopen, pypdf extraction/bounds, PDFium render and source hash. The service test verifies isolated movement, neighboring content and refusal behavior. Existing test covers image resize and source-text replacement | Fresh native Windows clicks on two visible added-text blocks both reported “No text run at that point”; native text drag and saved-output validation did not pass. Qt event path and service operation pass | Added-text drag implementation is automated-test complete; native failure remains open, so P3 and MVP gate stay open |
+
+The P3 captures under `docs/evidence/p3/` are actual `QMainWindow.grab()` images from the running Qt integration test, not screenshots of a Windows desktop session. They document selected image/text, resized image, and reopened saved output without being mislabeled as native Windows screenshots.
+
 ## Latest verification commands
 
-- `.venv\\Scripts\\python.exe -m pytest -q` — **102 passed** after adding explicit-width source text replacement through the service, executor and Qt selection workflow.
+- `.venv\\Scripts\\python.exe -m pytest -q` — **115 passed** after adding real Qt canvas mouse-event, text/image edit, and save/reopen coverage.
 - `.venv\\Scripts\\ruff.exe check .` — passed.
 - `.venv\\Scripts\\ruff.exe format --check .` — passed; 66 files already formatted.
 - `.venv\\Scripts\\mypy.exe src` — passed; 21 source files.

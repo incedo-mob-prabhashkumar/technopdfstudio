@@ -1,7 +1,7 @@
 """Bounded text and raster-image PDF creation using pypdf and Pillow.
 
 This first creation surface deliberately supports PDF base-14 Helvetica with
-Windows-1252 text and PNG/JPEG input only. It does not embed fonts or preserve
+Windows-1252 text and Pillow-decoded raster input. It does not embed fonts or preserve
 PNG transparency; transparent pixels are composited onto white.
 """
 
@@ -15,10 +15,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageChops, ImageMath, ImageOps, UnidentifiedImageError
 from pypdf import PdfReader, PdfWriter
 from pypdf._page import PageObject
 from pypdf.generic import (
@@ -31,6 +32,7 @@ from pypdf.generic import (
     FloatObject,
     NameObject,
     NumberObject,
+    RectangleObject,
     TextStringObject,
 )
 
@@ -45,6 +47,7 @@ from technopdf.pdf.operations import (
     _publish,
     _validate_pages,
 )
+from technopdf.pdf.render import PdfiumRenderer
 
 MAX_TEXT_BYTES = 2_000_000
 MAX_TEXT_PAGES = 500
@@ -52,6 +55,12 @@ MAX_IMAGE_INPUT_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_PIXELS = 25_000_000
 MAX_IMAGE_BATCH_BYTES = 256 * 1024 * 1024
 MAX_IMAGE_COUNT = 500
+MAX_INVERT_PAGES = 100
+MAX_INVERT_PAGE_PIXELS = 25_000_000
+MAX_INVERT_TOTAL_PIXELS = 80_000_000
+MAX_GRAYSCALE_PAGES = 100
+MAX_GRAYSCALE_PAGE_PIXELS = 25_000_000
+MAX_GRAYSCALE_TOTAL_PIXELS = 80_000_000
 _MAX_SIDE = 14_400.0
 
 
@@ -64,6 +73,17 @@ class AddedImagePlacement:
     y: float
     width: float
     height: float
+
+
+@dataclass(frozen=True, slots=True)
+class AddedTextPlacement:
+    """One explicitly tagged TechnoPDF text block with approximate page-space bounds."""
+
+    text_id: str
+    text: str
+    bounds: tuple[float, float, float, float]
+    font_name: str
+    font_size: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,11 +170,29 @@ def create_image_pdf(
     approved_read_roots: Sequence[Path],
     approved_write_roots: Sequence[Path],
     dpi: int = 150,
+    page_size: str = "fit",
+    orientation: str = "auto",
+    margin: float = 0,
+    scale_to_fit: bool = True,
     overwrite: bool = False,
 ) -> OperationResult:
-    """Create one page per PNG/JPEG, sizing each page from pixels and chosen DPI."""
+    """Create one page per supported raster image using bounded page geometry."""
     if isinstance(dpi, bool) or not isinstance(dpi, int) or not 36 <= dpi <= 600:
         raise ValueError("image resolution must be between 36 and 600 DPI")
+    presets = {
+        "a3": (841.89, 1190.55),
+        "a4": (595.28, 841.89),
+        "a5": (419.53, 595.28),
+        "letter": (612.0, 792.0),
+        "legal": (612.0, 1008.0),
+    }
+    if page_size != "fit" and page_size not in presets:
+        raise ValueError("page_size must be fit, A3, A4, A5, Letter, or Legal")
+    if orientation not in {"auto", "portrait", "landscape"}:
+        raise ValueError("orientation must be auto, portrait, or landscape")
+    _validate_coordinate(margin, "margin")
+    if margin < 0:
+        raise ValueError("margin must be nonnegative")
     paths = tuple(_approved_image_path(p, approved_read_roots) for p in image_paths)
     if not paths or len(paths) > MAX_IMAGE_COUNT:
         raise ValueError(f"select between 1 and {MAX_IMAGE_COUNT} images")
@@ -164,11 +202,36 @@ def create_image_pdf(
     for path in paths:
         image = _decode_image(path)
         width_px, height_px = image.size
-        width = width_px * 72 / dpi
-        height = height_px * 72 / dpi
+        image_width = width_px * 72 / dpi
+        image_height = height_px * 72 / dpi
+        if page_size == "fit":
+            width = image_width + margin * 2
+            height = image_height + margin * 2
+        else:
+            width, height = presets[page_size]
+            if (
+                orientation == "auto"
+                and (image_width > image_height) != (width > height)
+                or orientation == "landscape"
+                and width < height
+                or orientation == "portrait"
+                and width > height
+            ):
+                width, height = height, width
         _validate_page_size(width, height)
+        available_width = width - margin * 2
+        available_height = height - margin * 2
+        if available_width <= 0 or available_height <= 0:
+            raise ValueError("margin leaves no usable page area")
+        scale = min(available_width / image_width, available_height / image_height, 1.0) if scale_to_fit else 1.0
+        image_draw_width = image_width * scale
+        image_draw_height = image_height * scale
+        if image_draw_width > available_width or image_draw_height > available_height:
+            raise ValueError("image does not fit inside the selected page and margin")
         page = writer.add_blank_page(width, height)
-        _add_raster(page, writer, image, 0, 0, width, height)
+        x = (width - image_draw_width) / 2
+        y = (height - image_draw_height) / 2
+        _add_raster(page, writer, image, x, y, image_draw_width, image_draw_height)
     return _publish(writer, destination, paths, approved_write_roots, overwrite)
 
 
@@ -228,6 +291,624 @@ def add_text_to_page(
     return _publish(writer, destination, (source,), approved_write_roots, overwrite)
 
 
+def add_page_numbers(
+    source: Path,
+    destination: Path,
+    page_numbers: Sequence[int],
+    start_number: int,
+    prefix: str,
+    suffix: str,
+    font_size: float,
+    margin: float,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Add centered, tagged page-number text to selected pages in one atomic rewrite."""
+    if isinstance(start_number, bool) or not isinstance(start_number, int) or not 1 <= start_number <= 1_000_000:
+        raise ValueError("start_number must be an integer between 1 and 1000000")
+    if not isinstance(prefix, str) or not isinstance(suffix, str):
+        raise ValueError("page-number prefix and suffix must be text")
+    if len(prefix) > 100 or len(suffix) > 100:
+        raise ValueError("page-number prefix and suffix must be at most 100 characters")
+    _validate_coordinate(font_size, "font_size", positive=True)
+    _validate_coordinate(margin, "margin")
+    if not 1 <= font_size <= 200 or margin < 0:
+        raise ValueError("font_size must be 1..200 and margin must be nonnegative")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    indexes = _validate_pages(page_numbers, len(reader.pages), allow_duplicates=False)
+    writer = _copy_document(reader)
+    for position, index in enumerate(indexes):
+        page = writer.pages[index]
+        _require_simple_page_coordinates(page)
+        number = start_number + position
+        if number > 1_000_000:
+            raise ValueError("page number exceeds 1000000")
+        number_text = f"{prefix}{number}{suffix}"
+        width = len(number_text) * font_size * 0.52
+        page_width = float(page.mediabox.width)
+        if width + margin * 2 > page_width or margin + font_size * 1.25 > float(page.mediabox.height):
+            raise ValueError("page number does not fit inside the selected page")
+        x = (page_width - width) / 2
+        y = margin + font_size
+        _validate_overlay(number_text, x, y, font_size)
+        font_name = _install_font(
+            page,
+            writer,
+            DictionaryObject(
+                {
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                    NameObject("/Encoding"): NameObject("/WinAnsiEncoding"),
+                }
+            ),
+        )
+        stream = DecodedStreamObject()
+        stream.set_data(_text_stream([number_text], x, y, font_size, font_size * 1.25, font_name))
+        stream[NameObject("/TechnoPDFAddedText")] = BooleanObject(True)
+        stream[NameObject("/TechnoPDFTextID")] = TextStringObject(str(uuid4()))
+        stream[NameObject("/TechnoPDFX")] = FloatObject(x)
+        stream[NameObject("/TechnoPDFY")] = FloatObject(y)
+        stream[NameObject("/TechnoPDFFontSize")] = FloatObject(font_size)
+        stream[NameObject("/TechnoPDFFontResource")] = NameObject(font_name)
+        _append_content(page, writer, stream)
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def add_header_footer(
+    source: Path,
+    destination: Path,
+    page_numbers: Sequence[int],
+    header_left: str,
+    header_center: str,
+    header_right: str,
+    footer_left: str,
+    footer_center: str,
+    footer_right: str,
+    font_size: float,
+    margin: float,
+    skip_first_page: bool,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Add six-position header/footer text with page and date placeholders."""
+    fields = (header_left, header_center, header_right, footer_left, footer_center, footer_right)
+    if any(not isinstance(text, str) or len(text) > 500 for text in fields):
+        raise ValueError("header and footer text must be at most 500 characters each")
+    _validate_font_size(font_size)
+    _validate_coordinate(margin, "margin")
+    if not 0 <= margin <= 14400 or font_size > 72:
+        raise ValueError("margin must be nonnegative and font size must be at most 72")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    indexes = _validate_pages(page_numbers, len(reader.pages), allow_duplicates=False)
+    if skip_first_page:
+        indexes = tuple(index for index in indexes if index != 0)
+    writer = _copy_document(reader)
+    from datetime import date
+
+    today = date.today().strftime("%x")
+    total = len(reader.pages)
+    for index in indexes:
+        page = writer.pages[index]
+        _require_simple_page_coordinates(page)
+        width = float(page.mediabox.width)
+        height = float(page.mediabox.height)
+        placements: list[tuple[str, float, float]] = []
+        for row, baseline in ((fields[:3], height - margin - font_size), (fields[3:], margin)):
+            expanded = tuple(
+                text.replace("{page}", str(index + 1)).replace("{total}", str(total)).replace("{date}", today)
+                for text in row
+            )
+            for alignment, text in zip(("left", "center", "right"), expanded, strict=True):
+                if not text:
+                    continue
+                _validate_overlay(text, 0, baseline, font_size)
+                text_width = len(text) * font_size * 0.52
+                if text_width + 2 * margin > width or baseline < 0 or baseline + font_size > height:
+                    raise ValueError("header/footer text does not fit inside the selected page")
+                x = (
+                    margin
+                    if alignment == "left"
+                    else (width - text_width) / 2
+                    if alignment == "center"
+                    else width - margin - text_width
+                )
+                placements.append((text, x, baseline))
+        if placements:
+            font_name = _install_font(
+                page,
+                writer,
+                DictionaryObject(
+                    {
+                        NameObject("/Type"): NameObject("/Font"),
+                        NameObject("/Subtype"): NameObject("/Type1"),
+                        NameObject("/BaseFont"): NameObject("/Helvetica"),
+                        NameObject("/Encoding"): NameObject("/WinAnsiEncoding"),
+                    }
+                ),
+            )
+            stream = DecodedStreamObject()
+            stream.set_data(
+                "\n".join(
+                    _text_stream([text], x, y, font_size, font_size * 1.25, font_name).decode("ascii")
+                    for text, x, y in placements
+                ).encode("ascii")
+            )
+            _append_content(page, writer, stream)
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def add_preset_stamps(
+    source: Path,
+    destination: Path,
+    page_numbers: Sequence[int],
+    preset: str,
+    position: str,
+    opacity: float,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Draw a bordered preset stamp on selected pages as printable page content."""
+    labels = {
+        "CONFIDENTIAL": ("CONFIDENTIAL", (0.8, 0.0, 0.0)),
+        "APPROVED": ("APPROVED", (0.0, 0.6, 0.0)),
+        "DRAFT": ("DRAFT", (0.5, 0.5, 0.5)),
+        "URGENT": ("URGENT", (0.8, 0.0, 0.0)),
+        "FINAL": ("FINAL", (0.0, 0.0, 0.8)),
+        "VOID": ("VOID", (0.25, 0.25, 0.25)),
+    }
+    if preset not in labels:
+        raise ValueError("preset must be CONFIDENTIAL, APPROVED, DRAFT, URGENT, FINAL, or VOID")
+    if position not in {"center", "top-right", "bottom-right"}:
+        raise ValueError("position must be center, top-right, or bottom-right")
+    if (
+        isinstance(opacity, bool)
+        or not isinstance(opacity, (int, float))
+        or not math.isfinite(opacity)
+        or not 0 <= opacity <= 1
+    ):
+        raise ValueError("opacity must be between 0 and 1")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    indexes = _validate_pages(page_numbers, len(reader.pages), allow_duplicates=False)
+    writer = _copy_document(reader)
+    label, color = labels[preset]
+    font_size = 18.0
+    stamp_width = 150.0
+    stamp_height = 40.0
+    for index in indexes:
+        page = writer.pages[index]
+        _require_simple_page_coordinates(page)
+        page_width = float(page.mediabox.width)
+        page_height = float(page.mediabox.height)
+        if page_width < stamp_width + 72 or page_height < stamp_height + 72:
+            raise ValueError("the selected page is too small for the preset stamp")
+        if position == "center":
+            x, y = (page_width - stamp_width) / 2, (page_height - stamp_height) / 2
+        elif position == "top-right":
+            x, y = page_width - stamp_width - 36, page_height - stamp_height - 36
+        else:
+            x, y = page_width - stamp_width - 36, 36
+        font_name = _install_font(
+            page,
+            writer,
+            DictionaryObject(
+                {
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica-Bold"),
+                    NameObject("/Encoding"): NameObject("/WinAnsiEncoding"),
+                }
+            ),
+        )
+        resources_obj = page.get(NameObject("/Resources"))
+        resources = resources_obj.get_object() if resources_obj is not None else DictionaryObject()
+        if not isinstance(resources, DictionaryObject):
+            raise DocumentWriteError("page resources are not a PDF dictionary")
+        states_obj = resources.get(NameObject("/ExtGState"))
+        states = states_obj.get_object() if states_obj is not None else DictionaryObject()
+        if not isinstance(states, DictionaryObject):
+            raise DocumentWriteError("page graphics state resources are invalid")
+        state_name = NameObject("/TPStamp")
+        suffix = 1
+        while state_name in states:
+            suffix += 1
+            state_name = NameObject(f"/TPStamp{suffix}")
+        states[state_name] = writer._add_object(
+            DictionaryObject(
+                {
+                    NameObject("/Type"): NameObject("/ExtGState"),
+                    NameObject("/ca"): FloatObject(opacity),
+                    NameObject("/CA"): FloatObject(opacity),
+                }
+            )
+        )
+        resources[NameObject("/ExtGState")] = states
+        page[NameObject("/Resources")] = resources
+        red, green, blue = color
+        text_width = len(label) * font_size * 0.62
+        text_x = x + (stamp_width - text_width) / 2
+        text_y = y + (stamp_height - font_size) / 2 + 3
+        content = (
+            f"q {state_name} gs {red:g} {green:g} {blue:g} RG 3 w "
+            f"{x:g} {y:g} {stamp_width:g} {stamp_height:g} re S "
+            f"BT {font_name} {font_size:g} Tf {red:g} {green:g} {blue:g} rg "
+            f"{text_x:g} {text_y:g} Td <{label.encode('cp1252').hex()}> Tj ET Q"
+        )
+        stream = DecodedStreamObject()
+        stream.set_data(content.encode("ascii"))
+        stream[NameObject("/TechnoPDFPresetStamp")] = TextStringObject(label)
+        _append_content(page, writer, stream)
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def add_page_background(
+    source: Path,
+    destination: Path,
+    page_numbers: Sequence[int],
+    color: Sequence[float],
+    opacity: float,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Paint a color behind existing page content on selected pages."""
+    if len(color) != 3 or any(
+        isinstance(channel, bool)
+        or not isinstance(channel, (int, float))
+        or not math.isfinite(channel)
+        or not 0 <= channel <= 1
+        for channel in color
+    ):
+        raise ValueError("background color channels must be between 0 and 1")
+    if (
+        isinstance(opacity, bool)
+        or not isinstance(opacity, (int, float))
+        or not math.isfinite(opacity)
+        or not 0 <= opacity <= 1
+    ):
+        raise ValueError("opacity must be between 0 and 1")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    indexes = _validate_pages(page_numbers, len(reader.pages), allow_duplicates=False)
+    writer = _copy_document(reader)
+    red, green, blue = color
+    for index in indexes:
+        page = writer.pages[index]
+        _require_simple_page_coordinates(page)
+        width = float(page.mediabox.width)
+        height = float(page.mediabox.height)
+        resources_obj = page.get(NameObject("/Resources"))
+        resources = resources_obj.get_object() if resources_obj is not None else DictionaryObject()
+        if not isinstance(resources, DictionaryObject):
+            raise DocumentWriteError("page resources are not a PDF dictionary")
+        states_obj = resources.get(NameObject("/ExtGState"))
+        states = states_obj.get_object() if states_obj is not None else DictionaryObject()
+        if not isinstance(states, DictionaryObject):
+            raise DocumentWriteError("page graphics state resources are invalid")
+        state_name = NameObject("/TPBackground")
+        suffix = 1
+        while state_name in states:
+            suffix += 1
+            state_name = NameObject(f"/TPBackground{suffix}")
+        states[state_name] = writer._add_object(
+            DictionaryObject(
+                {
+                    NameObject("/Type"): NameObject("/ExtGState"),
+                    NameObject("/ca"): FloatObject(opacity),
+                    NameObject("/CA"): FloatObject(opacity),
+                }
+            )
+        )
+        resources[NameObject("/ExtGState")] = states
+        page[NameObject("/Resources")] = resources
+        background = DecodedStreamObject()
+        background.set_data(
+            f"q {state_name} gs {red:g} {green:g} {blue:g} rg 0 0 {width:g} {height:g} re f Q".encode("ascii")
+        )
+        background[NameObject("/TechnoPDFBackground")] = BooleanObject(True)
+        reference = writer._add_object(background)
+        contents = page.get(NameObject("/Contents"))
+        if contents is None:
+            page[NameObject("/Contents")] = reference
+        elif isinstance(contents, ArrayObject):
+            page[NameObject("/Contents")] = ArrayObject([reference, *contents])
+        else:
+            page[NameObject("/Contents")] = ArrayObject([reference, contents])
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def invert_page_colors(
+    source: Path,
+    destination: Path,
+    page_numbers: Sequence[int],
+    scale: float,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Rasterize and invert the displayed colors on selected pages.
+
+    Selected pages become image-only pages. Other pages retain their original
+    searchable vector content. The selected page boxes are normalized to their
+    rendered display dimensions so rotation and CropBox are represented correctly.
+    """
+    if (
+        isinstance(scale, bool)
+        or not isinstance(scale, (int, float))
+        or not math.isfinite(scale)
+        or not 0.5 <= scale <= 3
+    ):
+        raise ValueError("render scale must be between 0.5 and 3 pixels per PDF point")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    indexes = _validate_pages(page_numbers, len(reader.pages), allow_duplicates=False)
+    if len(indexes) > MAX_INVERT_PAGES:
+        raise ValueError(f"color inversion is limited to {MAX_INVERT_PAGES} selected pages")
+    writer = _copy_document(reader)
+    total_pixels = 0
+    with PdfiumRenderer(
+        source,
+        max_page_dimension=16_384,
+        max_page_pixels=MAX_INVERT_PAGE_PIXELS,
+    ) as renderer:
+        if renderer.info.page_count != len(reader.pages):
+            raise DocumentOpenError("PDFium and the PDF parser disagree about the page count")
+        for index in indexes:
+            info = renderer.page_info(index + 1)
+            page_width = info.width_points
+            page_height = info.height_points
+            pixel_width = math.ceil(page_width * scale)
+            pixel_height = math.ceil(page_height * scale)
+            page_pixels = pixel_width * pixel_height
+            if pixel_width > 16_384 or pixel_height > 16_384 or page_pixels > MAX_INVERT_PAGE_PIXELS:
+                raise ValueError(f"page {index + 1} exceeds the configured color-inversion render limit")
+            total_pixels += page_pixels
+            if total_pixels > MAX_INVERT_TOTAL_PIXELS:
+                raise ValueError(f"color inversion is limited to {MAX_INVERT_TOTAL_PIXELS} rendered pixels per command")
+            png = renderer.render_page(index + 1, scale)
+            with Image.open(BytesIO(png)) as rendered:
+                inverted = ImageOps.invert(rendered.convert("RGB"))
+            page = writer.pages[index]
+            display_box = RectangleObject((0, 0, page_width, page_height))
+            page.mediabox = display_box
+            page.cropbox = display_box
+            page[NameObject("/Rotate")] = NumberObject(0)
+            page[NameObject("/UserUnit")] = NumberObject(1)
+            for box_name in ("/TrimBox", "/BleedBox", "/ArtBox"):
+                page[NameObject(box_name)] = RectangleObject(display_box)
+            page[NameObject("/Resources")] = DictionaryObject()
+            page.pop(NameObject("/Contents"), None)
+            _add_raster(page, writer, inverted, 0, 0, page_width, page_height)
+            inverted.close()
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def convert_pages_to_grayscale(
+    source: Path,
+    destination: Path,
+    page_numbers: Sequence[int] | None,
+    scale: int,
+    method: str,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Rasterize selected pages in grayscale while preserving remaining pages.
+
+    The methods match PDFCraft's Rec.709 luminosity, RGB average, and HSL
+    lightness formulas. Selected pages become image-only; unselected pages stay
+    untouched and retain their searchable/vector content.
+    """
+    if isinstance(scale, bool) or not isinstance(scale, int) or scale not in {1, 2, 3}:
+        raise ValueError("grayscale render scale must be 1, 2, or 3 pixels per PDF point")
+    if method not in {"luminosity", "average", "lightness"}:
+        raise ValueError("grayscale method must be luminosity, average, or lightness")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    indexes = (
+        tuple(range(len(reader.pages)))
+        if page_numbers is None or len(page_numbers) == 0
+        else _validate_pages(page_numbers, len(reader.pages), allow_duplicates=False)
+    )
+    if len(indexes) > MAX_GRAYSCALE_PAGES:
+        raise ValueError(f"grayscale conversion is limited to {MAX_GRAYSCALE_PAGES} selected pages")
+    writer = _copy_document(reader)
+    total_pixels = 0
+    with PdfiumRenderer(
+        source,
+        max_page_dimension=16_384,
+        max_page_pixels=MAX_GRAYSCALE_PAGE_PIXELS,
+    ) as renderer:
+        if renderer.info.page_count != len(reader.pages):
+            raise DocumentOpenError("PDFium and the PDF parser disagree about the page count")
+        for index in indexes:
+            info = renderer.page_info(index + 1)
+            page_width = info.width_points
+            page_height = info.height_points
+            pixel_width = math.ceil(page_width * scale)
+            pixel_height = math.ceil(page_height * scale)
+            page_pixels = pixel_width * pixel_height
+            if pixel_width > 16_384 or pixel_height > 16_384 or page_pixels > MAX_GRAYSCALE_PAGE_PIXELS:
+                raise ValueError(f"page {index + 1} exceeds the configured grayscale render limit")
+            total_pixels += page_pixels
+            if total_pixels > MAX_GRAYSCALE_TOTAL_PIXELS:
+                raise ValueError(
+                    f"grayscale conversion is limited to {MAX_GRAYSCALE_TOTAL_PIXELS} rendered pixels per command"
+                )
+            rendered_png = renderer.render_page(index + 1, scale)
+            with Image.open(BytesIO(rendered_png)) as rendered:
+                gray = _to_grayscale(rendered.convert("RGB"), method)
+            page = writer.pages[index]
+            display_box = RectangleObject((0, 0, page_width, page_height))
+            page.mediabox = display_box
+            page.cropbox = display_box
+            page[NameObject("/Rotate")] = NumberObject(0)
+            page[NameObject("/UserUnit")] = NumberObject(1)
+            for box_name in ("/TrimBox", "/BleedBox", "/ArtBox"):
+                page[NameObject(box_name)] = RectangleObject(display_box)
+            page[NameObject("/Resources")] = DictionaryObject()
+            page.pop(NameObject("/Contents"), None)
+            _add_raster(page, writer, gray, 0, 0, page_width, page_height)
+            gray.close()
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def _to_grayscale(image: Image.Image, method: str) -> Image.Image:
+    red, green, blue = image.split()
+    if method == "luminosity":
+        result = image.convert("L", (0.2126, 0.7152, 0.0722, 0))
+    elif method == "average":
+        result = ImageMath.lambda_eval(
+            lambda e: e["convert"]((e["r"] + e["g"] + e["b"] + 1) / 3, "L"),
+            r=red,
+            g=green,
+            b=blue,
+        )
+    else:
+        high = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+        low = ImageChops.darker(ImageChops.darker(red, green), blue)
+        try:
+            result = ImageMath.lambda_eval(
+                lambda e: e["convert"]((e["high"] + e["low"] + 1) / 2, "L"),
+                high=high,
+                low=low,
+            )
+        finally:
+            high.close()
+            low.close()
+    red.close()
+    green.close()
+    blue.close()
+    return result
+
+
+def add_text_watermark(
+    source: Path,
+    destination: Path,
+    page_numbers: Sequence[int],
+    text: str,
+    opacity: float,
+    rotation: float,
+    font_size: float,
+    color: Sequence[float],
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Place centered, translucent WinAnsi text over selected pages."""
+    if not isinstance(text, str) or not text.strip() or len(text) > 500:
+        raise ValueError("watermark text must contain 1..500 characters")
+    if (
+        isinstance(opacity, bool)
+        or not isinstance(opacity, (int, float))
+        or not math.isfinite(opacity)
+        or not 0 <= opacity <= 1
+    ):
+        raise ValueError("opacity must be between 0 and 1")
+    if (
+        isinstance(rotation, bool)
+        or not isinstance(rotation, (int, float))
+        or not math.isfinite(rotation)
+        or abs(rotation) > 360
+    ):
+        raise ValueError("rotation must be between -360 and 360 degrees")
+    _validate_font_size(font_size)
+    if len(color) != 3 or any(
+        isinstance(channel, bool)
+        or not isinstance(channel, (int, float))
+        or not math.isfinite(channel)
+        or not 0 <= channel <= 1
+        for channel in color
+    ):
+        raise ValueError("watermark color channels must be between 0 and 1")
+    _validate_overlay(text, 0, 0, font_size)
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    indexes = _validate_pages(page_numbers, len(reader.pages), allow_duplicates=False)
+    writer = _copy_document(reader)
+    radians = math.radians(rotation)
+    cosine = math.cos(radians)
+    sine = math.sin(radians)
+    for index in indexes:
+        page = writer.pages[index]
+        _require_simple_page_coordinates(page)
+        page_width = float(page.mediabox.width)
+        page_height = float(page.mediabox.height)
+        text_width = len(text) * font_size * 0.56
+        rotated_width = abs(cosine) * text_width + abs(sine) * font_size
+        rotated_height = abs(sine) * text_width + abs(cosine) * font_size
+        if rotated_width > page_width or rotated_height > page_height:
+            raise ValueError("watermark text does not fit inside the selected page")
+        x = page_width / 2 - cosine * text_width / 2 + sine * font_size / 2
+        y = page_height / 2 - sine * text_width / 2 - cosine * font_size / 2
+        font_name = _install_font(
+            page,
+            writer,
+            DictionaryObject(
+                {
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica-Bold"),
+                    NameObject("/Encoding"): NameObject("/WinAnsiEncoding"),
+                }
+            ),
+        )
+        resources_obj = page.get(NameObject("/Resources"))
+        resources = resources_obj.get_object() if resources_obj is not None else DictionaryObject()
+        if not isinstance(resources, DictionaryObject):
+            raise DocumentWriteError("page resources are not a PDF dictionary")
+        states_obj = resources.get(NameObject("/ExtGState"))
+        states = states_obj.get_object() if states_obj is not None else DictionaryObject()
+        if not isinstance(states, DictionaryObject):
+            raise DocumentWriteError("page graphics state resources are invalid")
+        state_name = NameObject("/TPWatermark")
+        suffix = 1
+        while state_name in states:
+            suffix += 1
+            state_name = NameObject(f"/TPWatermark{suffix}")
+        state = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/ExtGState"),
+                NameObject("/ca"): FloatObject(opacity),
+                NameObject("/CA"): FloatObject(opacity),
+            }
+        )
+        states[state_name] = writer._add_object(state)
+        resources[NameObject("/ExtGState")] = states
+        page[NameObject("/Resources")] = resources
+        red, green, blue = color
+        stream = DecodedStreamObject()
+        stream.set_data(
+            (
+                f"q {state_name} gs {float(red):g} {float(green):g} {float(blue):g} rg "
+                f"BT {font_name} {font_size:g} Tf {cosine:g} {sine:g} {-sine:g} {cosine:g} {x:g} {y:g} Tm "
+                f"<{text.encode('cp1252').hex()}> Tj ET Q"
+            ).encode("ascii")
+        )
+        _append_content(page, writer, stream)
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
 def add_image_to_page(
     source: Path,
     destination: Path,
@@ -242,7 +923,7 @@ def add_image_to_page(
     approved_write_roots: Sequence[Path],
     overwrite: bool = False,
 ) -> OperationResult:
-    """Place a PNG/JPEG inside a page, preserving aspect ratio when one dimension is omitted."""
+    """Place a supported raster image inside a page, preserving aspect ratio when one dimension is omitted."""
     _validate_coordinate(x, "x")
     _validate_coordinate(y, "y")
     if width is not None:
@@ -273,6 +954,437 @@ def add_image_to_page(
         raise ValueError("image placement exceeds the selected page bounds")
     _add_raster(page, writer, image, x, y, width, height)
     return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def add_shape_to_page(
+    source: Path,
+    destination: Path,
+    page_number: int,
+    shape: str,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    stroke_color: Sequence[float],
+    fill_color: Sequence[float] | None,
+    line_width: float,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Add a bounded rectangle, ellipse, or line as a tagged PDF page-content object."""
+    if shape not in {"rectangle", "ellipse", "line"}:
+        raise ValueError("shape must be rectangle, ellipse, or line")
+    for label, value in (("x", x), ("y", y)):
+        _validate_coordinate(value, label)
+        if value < 0:
+            raise ValueError(f"{label} must be nonnegative")
+    _validate_coordinate(width, "width", positive=True)
+    _validate_coordinate(height, "height", positive=True)
+    _validate_coordinate(line_width, "line_width", positive=True)
+    for color in (stroke_color, fill_color):
+        if color is not None and (
+            len(color) != 3
+            or any(
+                isinstance(channel, bool) or not math.isfinite(channel) or not 0 <= channel <= 1 for channel in color
+            )
+        ):
+            raise ValueError("colors must have three finite channels between 0 and 1")
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    index = _validate_pages((page_number,), len(reader.pages), allow_duplicates=False)[0]
+    writer = _copy_document(reader)
+    page = writer.pages[index]
+    _require_simple_page_coordinates(page)
+    page_width, page_height = float(page.mediabox.width), float(page.mediabox.height)
+    if x + width > page_width or y + height > page_height:
+        raise ValueError("shape exceeds the selected page bounds")
+    commands = ["q", f"{stroke_color[0]:g} {stroke_color[1]:g} {stroke_color[2]:g} RG", f"{line_width:g} w"]
+    if fill_color is not None:
+        commands.append(f"{fill_color[0]:g} {fill_color[1]:g} {fill_color[2]:g} rg")
+    if shape == "rectangle":
+        commands.append(f"{x:g} {y:g} {width:g} {height:g} re")
+    elif shape == "line":
+        commands.extend((f"{x:g} {y:g} m", f"{x + width:g} {y + height:g} l"))
+    else:
+        k = 0.552284749831
+        rx, ry, cx, cy = width / 2, height / 2, x + width / 2, y + height / 2
+        commands.extend(
+            (
+                f"{cx + rx:g} {cy:g} m",
+                f"{cx + rx:g} {cy + k * ry:g} {cx + k * rx:g} {cy + ry:g} {cx:g} {cy + ry:g} c",
+                f"{cx - k * rx:g} {cy + ry:g} {cx - rx:g} {cy + k * ry:g} {cx - rx:g} {cy:g} c",
+                f"{cx - rx:g} {cy - k * ry:g} {cx - k * rx:g} {cy - ry:g} {cx:g} {cy - ry:g} c",
+                f"{cx + k * rx:g} {cy - ry:g} {cx + rx:g} {cy - k * ry:g} {cx + rx:g} {cy:g} c",
+                "h",
+            )
+        )
+    if fill_color is not None and shape != "line":
+        commands.append("B")
+    else:
+        commands.append("S")
+    commands.append("Q")
+    stream = DecodedStreamObject()
+    stream.set_data(("\n".join(commands) + "\n").encode("ascii"))
+    stream[NameObject("/TechnoPDFAddedShape")] = BooleanObject(True)
+    stream[NameObject("/TechnoPDFShapeID")] = TextStringObject(str(uuid4()))
+    stream[NameObject("/TechnoPDFShapeType")] = NameObject(f"/{shape}")
+    stream[NameObject("/TechnoPDFBounds")] = ArrayObject(FloatObject(value) for value in (x, y, x + width, y + height))
+    stream[NameObject("/TechnoPDFStrokeColor")] = ArrayObject(FloatObject(value) for value in stroke_color)
+    stream[NameObject("/TechnoPDFFillColor")] = (
+        ArrayObject(FloatObject(value) for value in fill_color) if fill_color is not None else NameObject("/None")
+    )
+    stream[NameObject("/TechnoPDFLineWidth")] = FloatObject(line_width)
+    _append_content(page, writer, stream)
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def add_link_to_page(
+    source: Path,
+    destination: Path,
+    page_number: int,
+    url: str,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Add a bounded external URI link annotation in lower-left PDF coordinates."""
+    _validate_external_uri(url)
+    for label, value in (("x", x), ("y", y)):
+        _validate_coordinate(value, label)
+    for label, value in (("width", width), ("height", height)):
+        _validate_coordinate(value, label, positive=True)
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    index = _validate_pages((page_number,), len(reader.pages), allow_duplicates=False)[0]
+    writer = _copy_document(reader)
+    page = writer.pages[index]
+    page_width = float(page.mediabox.width)
+    page_height = float(page.mediabox.height)
+    if x + width > page_width or y + height > page_height:
+        raise ValueError("link rectangle exceeds the selected page bounds")
+    annotation = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Link"),
+            NameObject("/Rect"): ArrayObject(
+                [FloatObject(x), FloatObject(y), FloatObject(x + width), FloatObject(y + height)]
+            ),
+            NameObject("/Border"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(0)]),
+            NameObject("/A"): DictionaryObject(
+                {
+                    NameObject("/S"): NameObject("/URI"),
+                    NameObject("/URI"): TextStringObject(url),
+                }
+            ),
+        }
+    )
+    annotation_ref = writer._add_object(annotation)
+    existing = page.get(NameObject("/Annots"))
+    if existing is None:
+        page[NameObject("/Annots")] = ArrayObject([annotation_ref])
+    else:
+        annots = existing.get_object()
+        if not isinstance(annots, ArrayObject):
+            raise UnsupportedDocumentError("Page annotations are not a supported array")
+        annots.append(annotation_ref)
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def add_sticky_note_to_page(
+    source: Path,
+    destination: Path,
+    page_number: int,
+    x: float,
+    y: float,
+    contents: str,
+    author: str,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Add a standard, non-actionable PDF sticky-note annotation."""
+    if not isinstance(contents, str) or not contents.strip() or len(contents) > 8_000:
+        raise ValueError("note text must contain 1 to 8000 characters")
+    if any(ord(char) < 32 and char not in "\n\r\t" for char in contents):
+        raise ValueError("note text cannot contain control characters")
+    if not isinstance(author, str) or not author.strip() or len(author) > 256:
+        raise ValueError("note author must contain 1 to 256 characters")
+    if any(ord(char) < 32 and char not in "\n\r\t" for char in author):
+        raise ValueError("note author cannot contain control characters")
+    for label, value in (("x", x), ("y", y)):
+        _validate_coordinate(value, label)
+
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    index = _validate_pages((page_number,), len(reader.pages), allow_duplicates=False)[0]
+    writer = _copy_document(reader)
+    page = writer.pages[index]
+    media = page.mediabox
+    llx, lly = float(media.left), float(media.bottom)
+    page_width, page_height = float(media.width), float(media.height)
+    note_size = 20.0
+    if x + note_size > page_width or y + note_size > page_height:
+        raise ValueError("sticky note rectangle exceeds the selected page bounds")
+
+    annotation = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Text"),
+            NameObject("/Rect"): ArrayObject(
+                [
+                    FloatObject(llx + x),
+                    FloatObject(lly + y),
+                    FloatObject(llx + x + note_size),
+                    FloatObject(lly + y + note_size),
+                ]
+            ),
+            NameObject("/Contents"): TextStringObject(contents.strip()),
+            NameObject("/T"): TextStringObject(author.strip()),
+            NameObject("/Name"): NameObject("/Note"),
+            NameObject("/C"): ArrayObject([FloatObject(1), FloatObject(0.86), FloatObject(0.35)]),
+            NameObject("/NM"): TextStringObject(f"TechnoPDF-{uuid4()}"),
+        }
+    )
+    note_ref = writer._add_object(annotation)
+    existing = page.get(NameObject("/Annots"))
+    if existing is None:
+        page[NameObject("/Annots")] = ArrayObject([note_ref])
+    else:
+        annots = existing.get_object()
+        if not isinstance(annots, ArrayObject) or len(annots) >= 10_000:
+            raise UnsupportedDocumentError("Page annotations are not a supported array")
+        annots.append(note_ref)
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def _validate_external_uri(url: str) -> None:
+    if not isinstance(url, str) or not 1 <= len(url) <= 2048 or any(ord(char) < 0x20 for char in url):
+        raise ValueError("link URL must contain 1 to 2048 printable characters")
+    parsed = urlsplit(url)
+    if parsed.scheme in {"https", "http"}:
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+            raise ValueError("HTTP links must include a hostname and cannot include credentials")
+    elif parsed.scheme == "mailto":
+        if not parsed.path or "@" not in parsed.path or parsed.netloc:
+            raise ValueError("mailto links must include an email address")
+    else:
+        raise ValueError("only http, https, and mailto links are supported")
+
+
+def transform_shape_by_handle(
+    source: Path,
+    destination: Path,
+    page_number: int,
+    object_handle: str,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Move or resize a TechnoPDF shape whose saved style metadata is complete."""
+    for label, value in (("x", x), ("y", y)):
+        _validate_coordinate(value, label)
+        if value < 0:
+            raise ValueError(f"{label} must be nonnegative")
+    _validate_coordinate(width, "width", positive=True)
+    _validate_coordinate(height, "height", positive=True)
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    index = _validate_pages((page_number,), len(reader.pages), allow_duplicates=False)[0]
+    inventory = inspect_page_content(source, page_number)
+    target = next((item for item in inventory.objects if item.kind == "shape" and item.handle == object_handle), None)
+    if target is None:
+        raise UnsupportedDocumentError("selected shape is stale or is not a TechnoPDF-added shape")
+    writer = _copy_document(reader)
+    page = writer.pages[index]
+    _require_simple_page_coordinates(page)
+    if x + width > float(page.mediabox.width) or y + height > float(page.mediabox.height):
+        raise ValueError("shape placement exceeds the selected page bounds")
+    shape_id = _shape_id_for_handle(object_handle, reader.pages[index])
+    streams = _page_streams(page)
+    replaced = False
+    for stream_ref in streams:
+        stream = stream_ref.get_object()
+        if str(stream.get("/TechnoPDFShapeID", "")) != shape_id:
+            continue
+        shape = str(stream.get("/TechnoPDFShapeType", "")).lstrip("/")
+        stroke = _shape_color(stream.get("/TechnoPDFStrokeColor"))
+        fill_object = stream.get("/TechnoPDFFillColor")
+        fill = None if fill_object == "/None" else _shape_color(fill_object)
+        line_width = float(stream.get("/TechnoPDFLineWidth", 0))
+        _validate_coordinate(line_width, "line width", positive=True)
+        replacement = _shape_stream(shape, x, y, width, height, stroke, fill, line_width, shape_id)
+        _replace_page_stream(page, stream_ref, replacement, writer)
+        replaced = True
+        break
+    if not replaced:
+        raise UnsupportedDocumentError("selected shape stream could not be resolved")
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def delete_shape_by_handle(
+    source: Path,
+    destination: Path,
+    page_number: int,
+    object_handle: str,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Delete one isolated TechnoPDF shape stream by its current inventory handle."""
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    index = _validate_pages((page_number,), len(reader.pages), allow_duplicates=False)[0]
+    inventory = inspect_page_content(source, page_number)
+    if not any(item.kind == "shape" and item.handle == object_handle for item in inventory.objects):
+        raise UnsupportedDocumentError("selected shape is stale or is not a TechnoPDF-added shape")
+    shape_id = _shape_id_for_handle(object_handle, reader.pages[index])
+    writer = _copy_document(reader)
+    page = writer.pages[index]
+    streams = _page_streams(page)
+    kept: list[object] = []
+    removed = False
+    for stream_ref in streams:
+        stream = stream_ref.get_object()
+        if not removed and str(stream.get("/TechnoPDFShapeID", "")) == shape_id:
+            removed = True
+            continue
+        kept.append(stream_ref)
+    if not removed:
+        raise UnsupportedDocumentError("selected shape stream could not be resolved")
+    page[NameObject("/Contents")] = ArrayObject(kept)
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def _shape_handle(shape_id: str) -> str:
+    return hashlib.sha256(f"technopdf-shape:{shape_id}".encode()).hexdigest()[:32]
+
+
+def _shape_style_is_complete(stream: object) -> bool:
+    if not isinstance(stream, DictionaryObject):
+        return False
+    stroke = stream.get("/TechnoPDFStrokeColor")
+    fill = stream.get("/TechnoPDFFillColor")
+    width = stream.get("/TechnoPDFLineWidth")
+    if width is None:
+        return False
+    try:
+        _shape_color(stroke)
+        if fill != "/None":
+            _shape_color(fill)
+        line_width = float(width)
+    except (UnsupportedDocumentError, TypeError, ValueError):
+        return False
+    return math.isfinite(line_width) and line_width > 0
+
+
+def _shape_id_for_handle(handle: str, page: PageObject) -> str:
+    if not re.fullmatch(r"[0-9a-f]{32}", handle):
+        raise ValueError("shape handle is invalid")
+    for reference in _page_streams(page):
+        stream = reference.get_object()
+        shape_id = str(stream.get("/TechnoPDFShapeID", ""))
+        if stream.get("/TechnoPDFAddedShape") and _shape_handle(shape_id) == handle:
+            return shape_id
+    raise UnsupportedDocumentError("selected shape has no stable TechnoPDF identifier")
+
+
+def _shape_color(value: object) -> tuple[float, float, float]:
+    if not isinstance(value, ArrayObject) or len(value) != 3:
+        raise UnsupportedDocumentError("selected shape does not contain saved style metadata")
+    color: tuple[float, float, float] = (float(value[0]), float(value[1]), float(value[2]))
+    if any(not math.isfinite(channel) or not 0 <= channel <= 1 for channel in color):
+        raise UnsupportedDocumentError("selected shape color metadata is invalid")
+    return color
+
+
+def _shape_stream(
+    shape: str,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    stroke_color: Sequence[float],
+    fill_color: Sequence[float] | None,
+    line_width: float,
+    shape_id: str,
+) -> DecodedStreamObject:
+    commands = ["q", f"{stroke_color[0]:g} {stroke_color[1]:g} {stroke_color[2]:g} RG", f"{line_width:g} w"]
+    if fill_color is not None:
+        commands.append(f"{fill_color[0]:g} {fill_color[1]:g} {fill_color[2]:g} rg")
+    if shape == "rectangle":
+        commands.append(f"{x:g} {y:g} {width:g} {height:g} re")
+    elif shape == "line":
+        commands.extend((f"{x:g} {y:g} m", f"{x + width:g} {y + height:g} l"))
+    elif shape == "ellipse":
+        k = 0.552284749831
+        rx, ry, cx, cy = width / 2, height / 2, x + width / 2, y + height / 2
+        commands.extend(
+            (
+                f"{cx + rx:g} {cy:g} m",
+                f"{cx + rx:g} {cy + k * ry:g} {cx + k * rx:g} {cy + ry:g} {cx:g} {cy + ry:g} c",
+                f"{cx - k * rx:g} {cy + ry:g} {cx - rx:g} {cy + k * ry:g} {cx - rx:g} {cy:g} c",
+                f"{cx - rx:g} {cy - k * ry:g} {cx - k * rx:g} {cy - ry:g} {cx:g} {cy - ry:g} c",
+                f"{cx + k * rx:g} {cy - ry:g} {cx + rx:g} {cy - k * ry:g} {cx + rx:g} {cy:g} c",
+                "h",
+            )
+        )
+    else:
+        raise UnsupportedDocumentError("selected shape type is unsupported")
+    commands.extend(("B" if fill_color is not None and shape != "line" else "S", "Q"))
+    stream = DecodedStreamObject()
+    stream.set_data(("\n".join(commands) + "\n").encode("ascii"))
+    stream[NameObject("/TechnoPDFAddedShape")] = BooleanObject(True)
+    stream[NameObject("/TechnoPDFShapeID")] = TextStringObject(shape_id)
+    stream[NameObject("/TechnoPDFShapeType")] = NameObject(f"/{shape}")
+    stream[NameObject("/TechnoPDFBounds")] = ArrayObject(FloatObject(value) for value in (x, y, x + width, y + height))
+    stream[NameObject("/TechnoPDFStrokeColor")] = ArrayObject(FloatObject(value) for value in stroke_color)
+    stream[NameObject("/TechnoPDFFillColor")] = (
+        ArrayObject(FloatObject(value) for value in fill_color) if fill_color is not None else NameObject("/None")
+    )
+    stream[NameObject("/TechnoPDFLineWidth")] = FloatObject(line_width)
+    return stream
+
+
+def _page_streams(page: PageObject) -> list[Any]:
+    contents = page.get(NameObject("/Contents"))
+    if contents is None:
+        return []
+    resolved = contents.get_object()
+    return list(resolved) if isinstance(resolved, ArrayObject) else [contents]
+
+
+def _replace_page_stream(page: PageObject, target: object, replacement: DecodedStreamObject, writer: PdfWriter) -> None:
+    streams = _page_streams(page)
+    replaced: list[object] = []
+    found = False
+    for reference in streams:
+        if reference is target and not found:
+            replaced.append(writer._add_object(replacement))
+            found = True
+        else:
+            replaced.append(reference)
+    if not found:
+        raise UnsupportedDocumentError("selected shape stream could not be resolved")
+    page[NameObject("/Contents")] = ArrayObject(replaced)
 
 
 def list_added_images(source: Path, page_number: int) -> tuple[str, ...]:
@@ -351,20 +1463,22 @@ def inspect_page_content(source: Path, page_number: int) -> PageContentInventory
     def add_object(
         kind: str,
         *,
+        handle: str | None = None,
         text: str | None = None,
         bounds: tuple[float, float, float, float] | None = None,
         resource_name: str | None = None,
         font_name: str | None = None,
         font_size: float | None = None,
+        editable: bool = False,
         limitation: str,
     ) -> None:
         nonlocal page_index
         if len(found) >= 2000:
             raise DocumentOpenError("page content exceeds the configured inventory object limit")
         material = f"{fingerprint}:{page_number}:{kind}:{page_index}".encode()
-        handle = hashlib.sha256(material).hexdigest()[:32]
+        handle = handle or hashlib.sha256(material).hexdigest()[:32]
         found.append(
-            PageContentObject(handle, kind, text, bounds, resource_name, font_name, font_size, False, limitation)
+            PageContentObject(handle, kind, text, bounds, resource_name, font_name, font_size, editable, limitation)
         )
         page_index += 1
 
@@ -427,7 +1541,69 @@ def inspect_page_content(source: Path, page_number: int) -> PageContentInventory
             limitation="Read-only inventory; clipping and shared-resource semantics are not yet resolved.",
         )
 
+    contents = page.get("/Contents")
+    content_streams = contents if isinstance(contents, ArrayObject) else [contents]
+    for reference in content_streams:
+        if reference is None:
+            continue
+        stream = reference.get_object()
+        if not stream.get("/TechnoPDFAddedShape"):
+            continue
+        raw_bounds = stream.get("/TechnoPDFBounds")
+        try:
+            shape_values = tuple(float(value) for value in raw_bounds)
+            bounds = (
+                (shape_values[0], shape_values[1], shape_values[2], shape_values[3]) if len(shape_values) == 4 else None
+            )
+            if bounds is not None and not all(math.isfinite(value) for value in bounds):
+                bounds = None
+        except (TypeError, ValueError):
+            bounds = None
+        add_object(
+            "shape",
+            handle=_shape_handle(str(stream.get("/TechnoPDFShapeID", ""))),
+            bounds=bounds,
+            resource_name=str(stream.get("/TechnoPDFShapeType", "/unknown")).lstrip("/"),
+            editable=_shape_style_is_complete(stream),
+            limitation=(
+                "TechnoPDF shape; move, resize, and delete are supported."
+                if _shape_style_is_complete(stream)
+                else (
+                    "Older shape style metadata is incomplete; move and resize are unavailable, "
+                    "but delete is supported."
+                )
+            ),
+        )
+
     page.extract_text(visitor_text=visit_text, visitor_operand_before=visit_operator)
+    annotations = page.get("/Annots")
+    if annotations is not None:
+        entries = annotations.get_object()
+        if isinstance(entries, ArrayObject):
+            for reference in entries[:2000]:
+                annotation = reference.get_object()
+                if not isinstance(annotation, DictionaryObject) or annotation.get("/Subtype") != "/Link":
+                    continue
+                action_ref = annotation.get("/A")
+                action = action_ref.get_object() if action_ref is not None else None
+                if not isinstance(action, DictionaryObject) or action.get("/S") != "/URI":
+                    continue
+                uri = action.get("/URI")
+                if not isinstance(uri, str):
+                    continue
+                try:
+                    _validate_external_uri(uri)
+                    raw_rect = annotation.get("/Rect")
+                    values = tuple(float(value) for value in raw_rect) if raw_rect is not None else ()
+                except (TypeError, ValueError):
+                    continue
+                bounds = values if len(values) == 4 and all(math.isfinite(value) for value in values) else None
+                add_object(
+                    "link",
+                    text=uri,
+                    bounds=bounds,
+                    limitation="External URI link; only HTTP, HTTPS, and mailto targets are retained.",
+                )
     return PageContentInventory(page_number, fingerprint, rotation, crop, tuple(found))
 
 
@@ -919,6 +2095,154 @@ def list_added_text(source: Path, page_number: int) -> tuple[tuple[str, str], ..
     return tuple(found)
 
 
+def list_added_text_placements(source: Path, page_number: int) -> tuple[AddedTextPlacement, ...]:
+    """List tagged text blocks with conservative hit-test bounds in PDF user space."""
+    reader = _open_reader(Path(source).resolve(strict=True))
+    index = _validate_pages((page_number,), len(reader.pages), allow_duplicates=False)[0]
+    page = reader.pages[index]
+    contents = page.get("/Contents")
+    streams = contents if isinstance(contents, ArrayObject) else [contents]
+    placements: list[AddedTextPlacement] = []
+    for reference in streams:
+        if reference is None:
+            continue
+        stream = reference.get_object()
+        if stream.get("/TechnoPDFAddedText") != BooleanObject(True):
+            continue
+        text_id = str(stream.get("/TechnoPDFTextID", ""))
+        x, y = float(stream.get("/TechnoPDFX", -1)), float(stream.get("/TechnoPDFY", -1))
+        size = float(stream.get("/TechnoPDFFontSize", 0))
+        font_name = str(stream.get("/TechnoPDFFontResource", ""))
+        if not text_id or x < 0 or y < 0 or not 1 <= size <= 200 or not font_name.startswith("/TPHelvetica"):
+            continue
+        content = ContentStream(reference, reader)
+        lines = [
+            str(operands[0])
+            for operands, operator in content.operations
+            if operator in {b"Tj", b"'", b'"'} and operands and str(operands[0])
+        ]
+        if not lines:
+            continue
+        leading = size * 1.25
+        width = max(len(line) for line in lines) * size * 0.52
+        bounds = (x, y - (len(lines) - 1) * leading - size * 0.25, x + width, y + size)
+        placements.append(AddedTextPlacement(text_id, "\n".join(lines), bounds, font_name, size))
+    return tuple(placements)
+
+
+def move_added_text(
+    source: Path,
+    destination: Path,
+    page_number: int,
+    text_id: str,
+    dx: float,
+    dy: float,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Translate exactly one isolated TechnoPDF-tagged text block."""
+    _validate_coordinate(dx, "dx")
+    _validate_coordinate(dy, "dy")
+    try:
+        text_id = str(UUID(text_id))
+    except ValueError as exc:
+        raise ValueError("text handle is invalid") from exc
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    index = _validate_pages((page_number,), len(reader.pages), allow_duplicates=False)[0]
+    page = reader.pages[index]
+    _require_simple_page_coordinates(page)
+    media_width, media_height = float(page.mediabox.width), float(page.mediabox.height)
+    placements = [item for item in list_added_text_placements(source, page_number) if item.text_id == text_id]
+    if len(placements) != 1:
+        raise UnsupportedDocumentError("selected text is stale, unsupported, or ambiguous; no change was made")
+    placement = placements[0]
+    contents = page.get("/Contents")
+    streams = contents if isinstance(contents, ArrayObject) else [contents]
+    positions: list[tuple[int, Any]] = []
+    for position, reference in enumerate(streams):
+        if reference is None:
+            continue
+        tagged = cast(Any, reference).get_object()
+        if (
+            tagged.get("/TechnoPDFAddedText") == BooleanObject(True)
+            and str(tagged.get("/TechnoPDFTextID", "")) == text_id
+        ):
+            positions.append((position, reference))
+    if len(positions) != 1:
+        raise UnsupportedDocumentError("selected text stream is shared or ambiguous; no change was made")
+    stream_position, reference = positions[0]
+    tagged = cast(Any, reference).get_object()
+    old_x, old_y = float(tagged.get("/TechnoPDFX", -1)), float(tagged.get("/TechnoPDFY", -1))
+    new_x, new_y = old_x + dx, old_y + dy
+    moved_bounds = (
+        placement.bounds[0] + dx,
+        placement.bounds[1] + dy,
+        placement.bounds[2] + dx,
+        placement.bounds[3] + dy,
+    )
+    if old_x < 0 or old_y < 0 or moved_bounds[0] < 0 or moved_bounds[1] < 0:
+        raise ValueError("moved text must remain inside the selected page")
+    if moved_bounds[2] > media_width or moved_bounds[3] > media_height:
+        raise ValueError("moved text must remain inside the selected page")
+
+    content = ContentStream(reference, reader)
+    operations = content.operations
+    if (
+        len(operations) < 6
+        or operations[0][1] != b"BT"
+        or operations[1][1] != b"Tf"
+        or operations[2][1] != b"Td"
+        or operations[-1][1] != b"ET"
+        or not any(operator == b"Tj" for _, operator in operations)
+    ):
+        raise UnsupportedDocumentError("added text stream structure is unsupported; no change was made")
+    position_operands = operations[2][0]
+    if len(position_operands) != 2 or any(
+        not isinstance(value, (int, float, NumberObject, FloatObject)) for value in position_operands
+    ):
+        raise UnsupportedDocumentError("added text position is malformed; no change was made")
+    operations[2] = (
+        [FloatObject(float(position_operands[0]) + dx), FloatObject(float(position_operands[1]) + dy)],
+        b"Td",
+    )
+
+    writer = _copy_document(reader)
+    writer_page = writer.pages[index]
+    writer_contents = writer_page.get(NameObject("/Contents"))
+    if isinstance(writer_contents, ArrayObject):
+        writer_ref = writer_contents[stream_position]
+    elif writer_contents is not None and stream_position == 0:
+        writer_ref = writer_contents
+    else:
+        raise UnsupportedDocumentError("text content stream structure is ambiguous; no change was made")
+    writer_stream = writer_ref.get_object()
+    rewritten = ContentStream(writer_ref, writer)
+    rewritten.operations = operations
+    replacement = DecodedStreamObject()
+    replacement.set_data(rewritten.get_data())
+    for key in (
+        "/TechnoPDFAddedText",
+        "/TechnoPDFTextID",
+        "/TechnoPDFX",
+        "/TechnoPDFY",
+        "/TechnoPDFFontSize",
+        "/TechnoPDFFontResource",
+    ):
+        replacement[NameObject(key)] = writer_stream[NameObject(key)]
+    replacement[NameObject("/TechnoPDFX")] = FloatObject(new_x)
+    replacement[NameObject("/TechnoPDFY")] = FloatObject(new_y)
+    replacement_ref = writer._add_object(replacement)
+    if isinstance(writer_contents, ArrayObject):
+        writer_contents[stream_position] = replacement_ref
+    else:
+        writer_page[NameObject("/Contents")] = replacement_ref
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
 def edit_added_text(
     source: Path,
     destination: Path,
@@ -991,6 +2315,154 @@ def edit_added_text(
     ):
         replacement[NameObject(key)] = old_stream[NameObject(key)]
     writer_contents[position] = writer._add_object(replacement)
+    return _publish(writer, destination, (source,), approved_write_roots, overwrite)
+
+
+def delete_added_text(
+    source: Path,
+    destination: Path,
+    page_number: int,
+    text_id: str,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Remove one canonical app-added text stream without masking its pixels."""
+    return _change_added_text_properties(
+        source,
+        destination,
+        page_number,
+        text_id,
+        None,
+        approved_read_roots=approved_read_roots,
+        approved_write_roots=approved_write_roots,
+        overwrite=overwrite,
+    )
+
+
+def resize_added_text_font(
+    source: Path,
+    destination: Path,
+    page_number: int,
+    text_id: str,
+    font_size: float,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool = False,
+) -> OperationResult:
+    """Change base-14 Helvetica size while preserving an added block's lines and origin."""
+    _validate_font_size(font_size)
+    return _change_added_text_properties(
+        source,
+        destination,
+        page_number,
+        text_id,
+        font_size,
+        approved_read_roots=approved_read_roots,
+        approved_write_roots=approved_write_roots,
+        overwrite=overwrite,
+    )
+
+
+def _change_added_text_properties(
+    source: Path,
+    destination: Path,
+    page_number: int,
+    text_id: str,
+    font_size: float | None,
+    *,
+    approved_read_roots: Sequence[Path],
+    approved_write_roots: Sequence[Path],
+    overwrite: bool,
+) -> OperationResult:
+    try:
+        text_id = str(UUID(text_id))
+    except ValueError as exc:
+        raise ValueError("text handle is invalid") from exc
+    source = _approved_path(source, approved_read_roots, must_exist=True)
+    reader = _open_reader(source)
+    _ensure_safe_rewrite((reader,))
+    index = _validate_pages((page_number,), len(reader.pages), allow_duplicates=False)[0]
+    page = reader.pages[index]
+    _require_simple_page_coordinates(page)
+    contents = page.get("/Contents")
+    streams = contents if isinstance(contents, ArrayObject) else [contents]
+    matches = [
+        (position, ref)
+        for position, ref in enumerate(streams)
+        if ref is not None
+        and ref.get_object().get("/TechnoPDFAddedText") == BooleanObject(True)
+        and str(ref.get_object().get("/TechnoPDFTextID", "")) == text_id
+    ]
+    if len(matches) != 1:
+        raise UnsupportedDocumentError("selected added text is stale or ambiguous; no change was made")
+    position, reference = matches[0]
+    tagged = reference.get_object()
+    x, y = float(tagged.get("/TechnoPDFX", -1)), float(tagged.get("/TechnoPDFY", -1))
+    old_size = float(tagged.get("/TechnoPDFFontSize", 0))
+    font_name = str(tagged.get("/TechnoPDFFontResource", ""))
+    if not all(math.isfinite(value) for value in (x, y, old_size)) or x < 0 or y < 0:
+        raise UnsupportedDocumentError("added text position metadata is invalid")
+    _validate_font_size(old_size)
+    if not re.fullmatch(r"/TPHelvetica[0-9]*", font_name):
+        raise UnsupportedDocumentError("added text font is unsupported")
+    font_ref = page.get("/Resources", {}).get("/Font", {}).get(font_name)
+    font = font_ref.get_object() if font_ref is not None else None
+    if font is None or font.get("/BaseFont") != "/Helvetica" or font.get("/Encoding") != "/WinAnsiEncoding":
+        raise UnsupportedDocumentError("added text font resource is unsupported")
+    content = ContentStream(reference, reader)
+    lines = [str(args[0]) for args, operator in content.operations if operator == b"Tj" and len(args) == 1]
+    if not lines:
+        raise UnsupportedDocumentError("added text stream has no supported text")
+    canonical = DecodedStreamObject()
+    canonical.set_data(_text_stream(lines, x, y, old_size, old_size * 1.25, font_name))
+    expected = ContentStream(canonical, reader).operations
+    same_structure = len(content.operations) == len(expected)
+    for (actual_args, actual_op), (expected_args, expected_op) in zip(content.operations, expected, strict=False):
+        if actual_op != expected_op or len(actual_args) != len(expected_args):
+            same_structure = False
+            break
+        for actual, wanted in zip(actual_args, expected_args, strict=True):
+            if isinstance(actual, (int, float, NumberObject, FloatObject)) and isinstance(
+                wanted, (int, float, NumberObject, FloatObject)
+            ):
+                if not math.isclose(float(actual), float(wanted), rel_tol=1e-6, abs_tol=1e-4):
+                    same_structure = False
+            elif actual != wanted:
+                same_structure = False
+    if not same_structure:
+        raise UnsupportedDocumentError("added text stream structure is unsupported; no change was made")
+    if font_size is not None:
+        width, height = float(page.mediabox.width), float(page.mediabox.height)
+        if (
+            x + max(len(line) for line in lines) * font_size * 0.52 > width
+            or y + font_size > height
+            or y - len(lines) * font_size * 1.25 < 0
+        ):
+            raise ValueError("resized text exceeds the selected page bounds")
+    writer = _copy_document(reader)
+    writer_page = writer.pages[index]
+    writer_contents = writer_page.get("/Contents")
+    refs = list(writer_contents) if isinstance(writer_contents, ArrayObject) else [writer_contents]
+    if font_size is None:
+        del refs[position]
+    else:
+        replacement = DecodedStreamObject()
+        replacement.set_data(_text_stream(lines, x, y, font_size, font_size * 1.25, font_name))
+        for key in (
+            "/TechnoPDFAddedText",
+            "/TechnoPDFTextID",
+            "/TechnoPDFX",
+            "/TechnoPDFY",
+            "/TechnoPDFFontSize",
+            "/TechnoPDFFontResource",
+        ):
+            replacement[NameObject(key)] = tagged[NameObject(key)]
+        replacement[NameObject("/TechnoPDFFontSize")] = FloatObject(font_size)
+        refs[position] = writer._add_object(replacement)
+    writer_page[NameObject("/Contents")] = ArrayObject(refs)
     return _publish(writer, destination, (source,), approved_write_roots, overwrite)
 
 
@@ -1264,8 +2736,8 @@ def _decode_image_bytes(data: bytes) -> Image.Image:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(BytesIO(data)) as source:
-                if source.format not in {"PNG", "JPEG"}:
-                    raise ValueError("only PNG and JPEG images are supported")
+                if source.format not in {"PNG", "JPEG", "WEBP", "BMP", "TIFF"}:
+                    raise ValueError("supported raster formats are PNG, JPEG, WebP, BMP, and TIFF")
                 pixels = source.width * source.height
                 if not 1 <= pixels <= MAX_IMAGE_PIXELS:
                     raise ValueError(f"image must contain no more than {MAX_IMAGE_PIXELS} pixels")

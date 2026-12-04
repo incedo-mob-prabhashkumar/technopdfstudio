@@ -1,0 +1,370 @@
+<div class="studio" [class.light-theme]="!dark()">
+  <header class="document-header">
+    <button class="icon-button brand" aria-label="Go to Home" (click)="selectWorkspace('home')"><img src="assets/icons/book-open.svg" alt=""></button>
+    <div class="brand-name">TechnoPDF <span>Studio</span></div>
+    <div class="document-tabs" cdkDropList cdkDropListOrientation="horizontal" (cdkDropListDropped)="reorder($event)">
+      @for (doc of documents(); track doc.document_id) {
+        <div class="document-tab" cdkDrag [class.active]="selectedId() === doc.document_id">
+          <button class="tab-select" (click)="selectDocument(doc.document_id)" [attr.aria-label]="'Select document ' + doc.document_id.slice(0, 8)">
+            <img src="assets/icons/files.svg" alt=""><span>{{ doc.document_id.slice(0, 8) }}.pdf</span><i [class.dirty]="doc.dirty"></i>
+          </button>
+          <button class="tab-close" [attr.aria-label]="'Close document ' + doc.document_id.slice(0, 8)" (click)="closeDocument(doc.document_id)">×</button>
+        </div>
+      }
+    </div>
+    <button class="header-action" (click)="refresh()" [disabled]="!connected() || busy()">Refresh</button>
+    <button class="header-action open-action" (click)="openPicker()" [disabled]="!connected() || busy()">Open PDF</button>
+    <input id="pdf-file" class="visually-hidden" type="file" accept="application/pdf,.pdf" (change)="openFile($event)">
+    <input id="image-file" class="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/tiff,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff" (change)="addImageFile($event)">
+    <input id="image-pdf-files" class="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/tiff,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff" multiple (change)="chooseImagesForPdf($event)">
+    <button class="icon-button" aria-label="Toggle light and dark theme" (click)="toggleTheme()"><img src="assets/icons/settings-2.svg" alt=""></button>
+  </header>
+
+  <section class="workspace-toolbar">
+    <button class="menu-button" (click)="toggleMenu()" [attr.aria-expanded]="menuOpen()"><img src="assets/icons/panel-left.svg" alt=""> Menu</button>
+    <nav class="workspace-nav" aria-label="Workspace">
+      @for (tab of workspaces; track tab.id) {
+        <button [class.active]="workspace() === tab.id" (click)="selectWorkspace(tab.id)"><img [src]="'assets/icons/' + tab.icon + '.svg'" alt="">{{ tab.label }}</button>
+      }
+    </nav>
+    <div class="command-search">
+      <img src="assets/icons/file-input.svg" alt="">
+      <input aria-label="Search commands" placeholder="Search commands…" [ngModel]="commandQuery()" (ngModelChange)="commandQuery.set($event)">
+      @if (commandQuery()) {
+        <div class="command-results" role="listbox">
+          @for (command of filteredCommands(); track command) { <button role="option" (click)="chooseCommand(command)">{{ command }}</button> }
+          @if (!filteredCommands().length) { <span>No matching commands</span> }
+        </div>
+      }
+    </div>
+    <button class="toolbar-action" (click)="download()" [disabled]="!selectedDocument() || busy()"><img src="assets/icons/file-input.svg" alt=""> Export</button>
+  </section>
+
+  @if (menuOpen()) {
+    <div class="menu-popover">
+      <button (click)="menuAction('open')">Open PDF</button>
+      <button (click)="menuAction('create')">Create blank PDF</button>
+      <button (click)="menuAction('download')" [disabled]="!selectedDocument()">Download current PDF</button>
+      <button (click)="menuAction('close')" [disabled]="!selectedDocument()">Close document</button>
+    </div>
+  }
+  @if (confirmationMessage(); as confirmation) {
+    <div class="editor-dialog-backdrop confirmation-backdrop">
+      <section class="editor-dialog confirmation-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirmation-title" aria-describedby="confirmation-message">
+        <header><strong id="confirmation-title">Confirm action</strong></header>
+        <p id="confirmation-message">{{ confirmation }}</p>
+        <footer><button (click)="resolveConfirmation(false)">Cancel</button><button class="primary-button" (click)="resolveConfirmation(true)">Continue</button></footer>
+      </section>
+    </div>
+  }
+  @if (promptOpen()) {
+    <div class="editor-dialog-backdrop confirmation-backdrop">
+      <section class="editor-dialog confirmation-dialog" role="dialog" aria-modal="true" [attr.aria-label]="promptTitle()">
+        <header><strong>{{ promptTitle() }}</strong><button aria-label="Cancel" (click)="resolveInput(null)">×</button></header>
+        <p>{{ promptMessage() }}</p>
+        <input class="prompt-input" aria-label="Input value" [ngModel]="promptValue()" (ngModelChange)="promptValue.set($event)" (keydown.enter)="resolveInput(promptValue())">
+        <footer><button (click)="resolveInput(null)">Cancel</button><button class="primary-button" (click)="resolveInput(promptValue())">Continue</button></footer>
+      </section>
+    </div>
+  }
+
+  <div class="connection-bar">
+    <span class="connection-dot" [class.online]="connected()"></span>
+    <span>{{ connected() ? message() : 'Local API disconnected' }}</span>
+    @if (!connected()) {
+      <input aria-label="Loopback API URL" [ngModel]="baseUrl()" (ngModelChange)="baseUrl.set($event)">
+      <button class="connect-button" [disabled]="busy()" (click)="connect()">Connect</button>
+      <small class="connection-help">Start TechnoPDF’s local API from the project folder; no token is needed for loopback browser use.</small>
+    }
+  </div>
+
+  <main class="work-area">
+    <aside class="tool-rail" aria-label="Tools">
+      <button aria-label="Select tool" class="selected"><img src="assets/icons/square-dashed-mouse-pointer.svg" alt=""></button>
+      <button aria-label="Text tool" (click)="selectWorkspace('edit')"><img src="assets/icons/type.svg" alt=""></button>
+          <button aria-label="Organize pages" (click)="selectWorkspace('organize')"><img src="assets/icons/rows-3.svg" alt=""></button>
+          <button aria-label="Page objects" (click)="togglePanel('objects')"><img src="assets/icons/square-dashed-mouse-pointer.svg" alt=""></button>
+      <span class="rail-spacer"></span>
+      <button aria-label="Properties panel" (click)="togglePanel('properties')"><img src="assets/icons/settings-2.svg" alt=""></button>
+      <button aria-label="Pages panel" (click)="togglePanel('pages')"><img src="assets/icons/columns-2.svg" alt=""></button>
+    </aside>
+
+    <aside class="tool-catalog" [class.collapsed]="toolboxCollapsed()" aria-label="Studio Toolbox">
+      <header><strong>Studio Toolbox</strong><span>{{ toolboxToolCount() }}</span><button [attr.aria-label]="toolboxCollapsed() ? 'Expand toolbox' : 'Collapse toolbox'" (click)="toolboxCollapsed.update(value => !value)">{{ toolboxCollapsed() ? '›' : '‹' }}</button></header>
+      @if (!toolboxCollapsed()) {
+        <input class="toolbox-search" aria-label="Search tools" placeholder="Search supported tools…" [ngModel]="toolboxQuery()" (ngModelChange)="toolboxQuery.set($event)">
+        <nav class="toolbox-shortcuts" aria-label="Tool shortcuts">
+          @for (filter of ['All', 'Featured', 'Favorites', 'Recent']; track filter) {
+            <button [class.active]="toolboxFilter() === filter" (click)="selectToolboxFilter($any(filter))">{{ filter }}</button>
+          }
+        </nav>
+        <nav class="toolbox-categories" aria-label="Tool categories">
+          @for (filter of ['Pages', 'Annotate', 'Optimize', 'Security', 'Export', 'Append']; track filter) {
+            <button [class.active]="toolboxFilter() === filter" (click)="selectToolboxFilter($any(filter))">{{ filter }}</button>
+          }
+        </nav>
+        <div class="toolbox-list">
+          @for (tool of filteredToolboxTools(); track tool.id) {
+            <article class="tool-card">
+              <button class="tool-card-run" (click)="runTool(tool.id)" [disabled]="busy() || (tool.requiresDocument && !selectedDocument()) || (!connected() && (tool.id === 'open' || tool.id === 'create' || tool.id === 'images-to-pdf'))">
+                <strong>{{ tool.label }}</strong><small>{{ tool.description }}</small>
+              </button>
+              <button class="tool-favorite" [attr.aria-label]="favoriteTools().includes(tool.id) ? 'Remove favorite ' + tool.label : 'Favorite ' + tool.label" [attr.aria-pressed]="favoriteTools().includes(tool.id)" (click)="toggleFavoriteTool(tool.id)">{{ favoriteTools().includes(tool.id) ? '★' : '☆' }}</button>
+            </article>
+          } @empty {
+            <p class="toolbox-empty">No supported tools match this view yet. More reference features are not wired into this edition.</p>
+          }
+        </div>
+      }
+    </aside>
+
+    <section class="canvas" aria-label="Document canvas">
+      @if (error()) { <div class="notice error" role="alert">{{ error() }}</div> }
+      @if (busy()) { <div class="busy-indicator" role="status">Working…</div> }
+      @if (selectedDocument(); as doc) {
+        <div class="canvas-toolbar">
+          <span>{{ documentTitle() }}</span>
+          <button aria-label="Previous page" (click)="stepPage(-1)" [disabled]="page() <= 1">‹</button>
+          <span>Page {{ page() }} of {{ doc.page_count || 0 }}</span>
+          <button aria-label="Next page" (click)="stepPage(1)" [disabled]="page() >= doc.page_count">›</button>
+          <select aria-label="Page layout" [ngModel]="layout()" (ngModelChange)="setLayout($event)">
+            <option value="single">Single page</option><option value="continuous">Continuous</option><option value="two-up">Two page</option><option value="two-up-continuous">Two page continuous</option>
+          </select>
+          <button aria-label="Zoom out" (click)="zoomBy(-0.1)">−</button><span>{{ zoomLabel() }}</span><button aria-label="Zoom in" (click)="zoomBy(0.1)">+</button>
+          <button (click)="fitWidth.set(true)">Fit</button>
+        </div>
+        <div class="document-actions" aria-label="PDF editing actions">
+          <button (click)="history('undo')" [disabled]="busy()">Undo</button>
+          <button (click)="history('redo')" [disabled]="busy()">Redo</button>
+          @if (workspace() === 'home') {
+            <button (click)="searchText()" [disabled]="busy()">Find text</button>
+            <button (click)="viewMetadata()" [disabled]="busy()">View metadata</button>
+            <button (click)="download()" [disabled]="busy()">Save / Download</button>
+          } @else if (workspace() === 'organize') {
+            <button (click)="runPageCommand('page_insert_blank')" [disabled]="busy()">Insert page</button>
+            <button (click)="runPageCommand('page_duplicate')" [disabled]="busy()">Duplicate</button>
+            <button (click)="runPageCommand('page_move', -1)" [disabled]="busy() || page() <= 1">Move up</button>
+            <button (click)="runPageCommand('page_move', 1)" [disabled]="busy() || page() >= doc.page_count">Move down</button>
+            <button (click)="reversePages()" [disabled]="busy() || doc.page_count < 2">Reverse pages</button>
+            <button (click)="rotateSelectedPages()" [disabled]="busy()">Rotate selected pages</button>
+            <button (click)="runPageCommand('page_rotate')" [disabled]="busy()">Rotate 90°</button>
+            <button (click)="runPageCommand('page_delete')" [disabled]="busy()">Delete page</button>
+            <button (click)="extractPages()" [disabled]="busy()">Extract pages</button>
+            <button (click)="splitPdf()" [disabled]="busy()">Split PDF</button>
+            <button (click)="dividePages()" [disabled]="busy()">Divide pages</button>
+            <button (click)="cropPages()" [disabled]="busy()">Crop PDF</button>
+            <button (click)="mergeOpenDocuments()" [disabled]="busy() || documents().length < 2">Merge open PDFs</button>
+          } @else if (workspace() === 'edit') {
+            <button (click)="addText()" [disabled]="busy()">Add text</button>
+            <button (click)="openImagePicker()" [disabled]="busy()">Add image</button>
+            <select aria-label="Shape type" [ngModel]="shapeType()" (ngModelChange)="setShapeType($event)">
+              <option value="rectangle">Rectangle</option><option value="ellipse">Ellipse</option><option value="line">Line</option>
+            </select>
+            <button (click)="openShapeDialog()" [disabled]="busy()">Add shape</button>
+            <button (click)="openLinkDialog()" [disabled]="busy()">Add link</button>
+            <button (click)="addStickyNote()" [disabled]="busy()">Add sticky note</button>
+            <button (click)="addPageNumbers()" [disabled]="busy()">Page numbers</button>
+            <button (click)="addHeaderFooter()" [disabled]="busy()">Header &amp; Footer</button>
+            <button (click)="addPresetStamp()" [disabled]="busy()">Add stamp</button>
+            <button (click)="addPageBackground()" [disabled]="busy()">Page background</button>
+            <button (click)="addWatermark()" [disabled]="busy()">Add watermark</button>
+            <button (click)="fillPdfForm()" [disabled]="busy()">Fill PDF Form</button>
+            <button (click)="createPdfFormFields()" [disabled]="busy()">Create Form Fields</button>
+            <button (click)="addBookmark()" [disabled]="busy()">Add Bookmark</button>
+            <button (click)="removeAnnotations()" [disabled]="busy()">Remove Annotations</button>
+          } @else if (workspace() === 'convert') {
+            <button (click)="searchText()" [disabled]="busy()">Find text</button>
+            <button (click)="exportText()" [disabled]="busy()">Export text</button>
+            <button (click)="exportImages('png')" [disabled]="busy()">Export PNG</button>
+            <button (click)="exportImages('jpeg')" [disabled]="busy()">Export JPEG</button>
+            <button (click)="exportImages('webp')" [disabled]="busy()">Export WebP</button>
+            <button (click)="exportImages('bmp')" [disabled]="busy()">Export BMP</button>
+            <button (click)="exportImages('tiff')" [disabled]="busy()">Export TIFF</button>
+            <button (click)="convertToGrayscale()" [disabled]="busy()">PDF to Greyscale</button>
+          } @else if (workspace() === 'secure') {
+            <button (click)="startMetadataRemoval()" [disabled]="busy()">Remove Metadata</button>
+            <button (click)="openCompressionDialog()" [disabled]="busy()">Compress PDF</button>
+            <button (click)="removeAnnotations()" [disabled]="busy()">Remove Annotations</button>
+          }
+        </div>
+        @if (viewerError()) { <div class="notice error" role="alert">{{ viewerError() }}</div> }
+        <app-pdf-viewer [source]="pdfBlob()" [layout]="layout()" [currentPage]="page()" [zoomScale]="zoomScale()" [fitWidth]="fitWidth()" (currentPageChange)="setPage($event)" (pageCountChange)="onViewerPageCount($event)" (viewerError)="onViewerError($event)" />
+      } @else {
+        <div class="empty-state">
+          <div class="empty-icon"><img src="assets/icons/file-plus-2.svg" alt=""></div>
+          <h1>Your workspace</h1>
+          <p>Connect to the local API, then open a PDF or start with a blank page.</p>
+          <div class="empty-actions"><button class="primary-button" (click)="openPicker()" [disabled]="!connected() || busy()">Open PDF</button><button (click)="createBlank()" [disabled]="!connected() || busy()">Create blank PDF</button></div>
+          @if (!connected()) { <small>Start the optional local API and connect above.</small> }
+        </div>
+      }
+      <footer class="canvas-status"><span>{{ message() }}</span><span>{{ selectedDocument()?.dirty ? 'Unsaved changes' : (selectedDocument() ? (viewerError() ? 'Viewer issue' : 'Ready') : 'Ready') }}</span></footer>
+      @if (editorDialog(); as mode) {
+        <div class="editor-dialog-backdrop">
+          <section class="editor-dialog" role="dialog" aria-modal="true" [attr.aria-label]="mode === 'images-to-pdf' ? 'Create PDF from images' : mode === 'compress' ? 'Compress PDF' : mode === 'image' ? 'Add image' : mode === 'shape' ? 'Add shape' : mode === 'transform-shape' ? 'Move or resize shape' : mode === 'link' ? 'Add link' : 'Move or resize image'">
+            <header><strong>{{ mode === 'images-to-pdf' ? 'Create PDF from images' : mode === 'compress' ? 'Compress PDF' : mode === 'image' ? 'Add image to PDF' : mode === 'shape' ? 'Add shape to PDF' : mode === 'transform-shape' ? 'Move or resize shape' : mode === 'link' ? 'Add link to PDF' : 'Move or resize image' }}</strong><button aria-label="Cancel" (click)="cancelEditorDialog()">×</button></header>
+            @if (mode === 'images-to-pdf') {
+              <div class="dialog-file">{{ pendingImagePdfFiles()?.length }} images · {{ pendingImagePdfFiles()?.map(file => file.name).join(', ') }}</div>
+              <label>Page size<select [ngModel]="imagePdfPageSize()" (ngModelChange)="setImagePdfPageSize($event)"><option value="a3">A3</option><option value="a4">A4</option><option value="a5">A5</option><option value="letter">Letter</option><option value="legal">Legal</option><option value="fit">Fit to image</option></select></label>
+              <label>Orientation<select [ngModel]="imagePdfOrientation()" (ngModelChange)="setImagePdfOrientation($event)"><option value="auto">Match each image</option><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select></label>
+              <label>Margin (PDF points)<input type="number" min="0" max="14400" [ngModel]="imagePdfMargin()" (ngModelChange)="imagePdfMargin.set($event)"></label>
+              <label>Resolution (DPI)<input type="number" min="36" max="600" [ngModel]="imagePdfDpi()" (ngModelChange)="imagePdfDpi.set($event)"></label>
+              <label><input type="checkbox" [ngModel]="imagePdfScaleToFit()" (ngModelChange)="imagePdfScaleToFit.set($event)"> Scale down images to fit the page</label>
+              <small>PNG, JPEG, WebP, BMP, or TIFF. One page per image in selection order. Transparent pixels are placed on white.</small>
+            } @else if (mode === 'compress') {
+              <label>Image quality<select [ngModel]="compressQuality()" (ngModelChange)="compressQuality.set($event)"><option value="low">Low · smaller files, lower image quality</option><option value="medium">Medium · balanced (recommended)</option><option value="high">High · better image quality</option></select></label>
+              <label><input type="checkbox" [ngModel]="compressOptimizeImages()" (ngModelChange)="compressOptimizeImages.set($event)"> Optimize embedded images</label>
+              <label><input type="checkbox" [ngModel]="compressRemoveMetadata()" (ngModelChange)="compressRemoveMetadata.set($event)"> Remove document Info and XMP metadata</label>
+              <small>Vector text stays searchable. Eligible embedded images are recompressed but not downsampled. PDFs with signatures, forms or unsupported document structures are refused.</small>
+            } @else {
+            <p>Position and size use PDF points from the page’s bottom-left corner.</p>
+            @if (mode === 'image') {
+              <div class="dialog-file">{{ pendingImage()?.name }} · {{ pendingImage()?.size }} bytes</div>
+              <label>Left (X)<input type="number" min="0" max="14400" [ngModel]="imageX()" (ngModelChange)="imageX.set($event)"></label>
+              <label>Bottom (Y)<input type="number" min="0" max="14400" [ngModel]="imageY()" (ngModelChange)="imageY.set($event)"></label>
+              <label>Width<input type="number" min="1" max="14400" [ngModel]="imageWidth()" (ngModelChange)="imageWidth.set($event)"></label>
+              <label>Height <small>(blank keeps aspect ratio)</small><input type="number" min="1" max="14400" [ngModel]="imageHeight()" (ngModelChange)="imageHeight.set($event)"></label>
+            } @else if (mode === 'shape' || mode === 'transform-shape') {
+              <div class="dialog-file">{{ mode === 'transform-shape' ? (selectedShapeObject()?.resource_name || 'Shape') : shapeType() }} · page {{ page() }}</div>
+              <label>Left (X)<input type="number" min="0" max="14400" [ngModel]="shapeX()" (ngModelChange)="shapeX.set($event)"></label>
+              <label>Bottom (Y)<input type="number" min="0" max="14400" [ngModel]="shapeY()" (ngModelChange)="shapeY.set($event)"></label>
+              <label>Width<input type="number" min="1" max="14400" [ngModel]="shapeWidth()" (ngModelChange)="shapeWidth.set($event)"></label>
+              <label>Height<input type="number" min="1" max="14400" [ngModel]="shapeHeight()" (ngModelChange)="shapeHeight.set($event)"></label>
+            } @else if (mode === 'link') {
+              <div class="dialog-file">Clickable external link · page {{ page() }}</div>
+              <label>URL<input type="url" maxlength="2048" [ngModel]="linkUrl()" (ngModelChange)="linkUrl.set($event)" placeholder="https://example.com"></label>
+              <label>Left (X)<input type="number" min="0" max="14400" [ngModel]="shapeX()" (ngModelChange)="shapeX.set($event)"></label>
+              <label>Bottom (Y)<input type="number" min="0" max="14400" [ngModel]="shapeY()" (ngModelChange)="shapeY.set($event)"></label>
+              <label>Width<input type="number" min="1" max="14400" [ngModel]="shapeWidth()" (ngModelChange)="shapeWidth.set($event)"></label>
+              <label>Height<input type="number" min="1" max="14400" [ngModel]="shapeHeight()" (ngModelChange)="shapeHeight.set($event)"></label>
+              <small>Link annotations are clickable in PDF viewers. External links can open a browser.</small>
+            } @else {
+              <div class="dialog-file">{{ selectedImageObject()?.resource_name }} · page {{ page() }}</div>
+              <label>Left (X)<input type="number" min="0" max="14400" [ngModel]="imageX()" (ngModelChange)="imageX.set($event)"></label>
+              <label>Bottom (Y)<input type="number" min="0" max="14400" [ngModel]="imageY()" (ngModelChange)="imageY.set($event)"></label>
+              <label>Width<input type="number" min="1" max="14400" [ngModel]="imageWidth()" (ngModelChange)="imageWidth.set($event)"></label>
+              <label>Height<input type="number" min="1" max="14400" [ngModel]="imageHeight()" (ngModelChange)="imageHeight.set($event)"></label>
+            }
+            }
+            <footer><button (click)="cancelEditorDialog()">Cancel</button><button class="primary-button" (click)="mode === 'images-to-pdf' ? submitImagesToPdf() : mode === 'compress' ? submitCompression() : mode === 'shape' || mode === 'transform-shape' ? addShape() : mode === 'link' ? addLink() : addImage()">{{ mode === 'images-to-pdf' ? 'Create PDF' : mode === 'compress' ? 'Compress' : mode === 'image' ? 'Add image' : mode === 'shape' ? 'Add shape' : mode === 'transform-shape' ? 'Save changes' : mode === 'link' ? 'Add link' : 'Save changes' }}</button></footer>
+          </section>
+        </div>
+      }
+    </section>
+
+    <aside class="side-rail" aria-label="Document panels">
+      <button [class.active]="activePanel() === 'properties'" (click)="togglePanel('properties')"><img src="assets/icons/settings-2.svg" alt=""><span>Properties</span></button>
+      <button [class.active]="activePanel() === 'pages'" (click)="togglePanel('pages')"><img src="assets/icons/columns-2.svg" alt=""><span>Pages</span></button>
+      <button [class.active]="activePanel() === 'objects'" (click)="togglePanel('objects')"><img src="assets/icons/square-dashed-mouse-pointer.svg" alt=""><span>Objects</span></button>
+    </aside>
+
+    @if (activePanel()) {
+      <aside class="inspector">
+        <header><strong>{{ activePanel() === 'properties' ? 'Properties' : activePanel() === 'pages' ? 'Pages' : activePanel() === 'objects' ? 'Page objects' : activePanel() === 'convert' ? 'Convert & export' : 'Secure documents' }}</strong><button aria-label="Close panel" (click)="activePanel.set(null)">×</button></header>
+        @if (activePanel() === 'properties') {
+          @if (selectedDocument(); as doc) {
+            <div class="property"><span>Document</span><strong>{{ doc.document_id.slice(0, 8) }}.pdf</strong></div>
+            <div class="property"><span>Pages</span><strong>{{ doc.page_count }}</strong></div>
+            <div class="property"><span>Revision</span><strong>{{ doc.revision }}</strong></div>
+            <div class="property"><span>Status</span><strong>{{ doc.dirty ? 'Modified' : 'Saved' }}</strong></div>
+            <button class="wide-action" (click)="viewMetadata()" [disabled]="busy()">View PDF metadata</button>
+            @if (pdfMetadata(); as metadata) {
+              <div class="metadata-report" aria-label="PDF metadata report">
+                <h3>PDF metadata</h3>
+                @for (field of [
+                  { label: 'Title', value: metadata.title },
+                  { label: 'Author', value: metadata.author },
+                  { label: 'Subject', value: metadata.subject },
+                  { label: 'Keywords', value: metadata.keywords },
+                  { label: 'Creator', value: metadata.creator },
+                  { label: 'Producer', value: metadata.producer },
+                  { label: 'Created', value: metadata.creation_date },
+                  { label: 'Modified', value: metadata.modification_date },
+                  { label: 'PDF version', value: metadata.pdf_version },
+                ]; track field.label) {
+                  <div class="property"><span>{{ field.label }}</span><strong>{{ field.value || '—' }}</strong></div>
+                }
+                <div class="property"><span>File size</span><strong>{{ metadata.file_size_bytes }} bytes</strong></div>
+                <div class="property"><span>Encryption</span><strong>{{ metadata.is_encrypted ? 'Encrypted' : 'None' }}</strong></div>
+                <div class="property"><span>Digital signatures</span><strong>{{ metadata.has_signatures === null ? 'Unknown' : metadata.has_signatures ? 'Present' : 'None detected' }}</strong></div>
+                <h3>Pages</h3>
+                @for (item of metadata.pages; track item.page_number) {
+                  <div class="property"><span>Page {{ item.page_number }}</span><strong>{{ item.width_points }} × {{ item.height_points }} pt · {{ item.rotation_degrees }}°</strong></div>
+                }
+                @if (metadataEditing()) {
+                  <h3>Edit metadata</h3>
+                  <label class="metadata-field">Title<input [ngModel]="metadataDraft().title" (ngModelChange)="updateMetadataDraft('title', $event)"></label>
+                  <label class="metadata-field">Author<input [ngModel]="metadataDraft().author" (ngModelChange)="updateMetadataDraft('author', $event)"></label>
+                  <label class="metadata-field">Subject<input [ngModel]="metadataDraft().subject" (ngModelChange)="updateMetadataDraft('subject', $event)"></label>
+                  <label class="metadata-field">Keywords<input [ngModel]="metadataDraft().keywords" (ngModelChange)="updateMetadataDraft('keywords', $event)" placeholder="comma-separated"></label>
+                  <label class="metadata-field">Creator<input [ngModel]="metadataDraft().creator" (ngModelChange)="updateMetadataDraft('creator', $event)"></label>
+                  <label class="metadata-field">Producer<input [ngModel]="metadataDraft().producer" (ngModelChange)="updateMetadataDraft('producer', $event)"></label>
+                  <button class="wide-action" (click)="saveMetadataEdit()" [disabled]="busy()">Save metadata</button>
+                  <button class="wide-action" (click)="metadataEditing.set(false)" [disabled]="busy()">Cancel metadata edit</button>
+                } @else {
+                  <button class="wide-action" (click)="startMetadataEdit()" [disabled]="busy()">Edit PDF metadata</button>
+                }
+                @if (metadataRemovalOpen()) {
+                  <h3>Remove document metadata</h3>
+                  <p class="panel-empty">This removes selected PDF Info fields and catalog XMP. It does not erase text, annotations, attachments or metadata embedded in page content.</p>
+                  <div class="object-actions"><button (click)="selectMetadataRemovalOptions(true)">Select all</button><button (click)="selectMetadataRemovalOptions(false)">Deselect all</button></div>
+                  <label class="metadata-field"><input type="checkbox" [checked]="metadataRemovalOptions().remove_title" (change)="setMetadataRemovalOption('remove_title', $any($event.target).checked)">Title</label>
+                  <label class="metadata-field"><input type="checkbox" [checked]="metadataRemovalOptions().remove_author" (change)="setMetadataRemovalOption('remove_author', $any($event.target).checked)">Author</label>
+                  <label class="metadata-field"><input type="checkbox" [checked]="metadataRemovalOptions().remove_subject" (change)="setMetadataRemovalOption('remove_subject', $any($event.target).checked)">Subject</label>
+                  <label class="metadata-field"><input type="checkbox" [checked]="metadataRemovalOptions().remove_keywords" (change)="setMetadataRemovalOption('remove_keywords', $any($event.target).checked)">Keywords</label>
+                  <label class="metadata-field"><input type="checkbox" [checked]="metadataRemovalOptions().remove_creator" (change)="setMetadataRemovalOption('remove_creator', $any($event.target).checked)">Creator</label>
+                  <label class="metadata-field"><input type="checkbox" [checked]="metadataRemovalOptions().remove_producer" (change)="setMetadataRemovalOption('remove_producer', $any($event.target).checked)">Producer</label>
+                  <label class="metadata-field"><input type="checkbox" [checked]="metadataRemovalOptions().remove_creation_date" (change)="setMetadataRemovalOption('remove_creation_date', $any($event.target).checked)">Creation date</label>
+                  <label class="metadata-field"><input type="checkbox" [checked]="metadataRemovalOptions().remove_modification_date" (change)="setMetadataRemovalOption('remove_modification_date', $any($event.target).checked)">Modification date</label>
+                  <label class="metadata-field"><input type="checkbox" [checked]="metadataRemovalOptions().remove_xmp" (change)="setMetadataRemovalOption('remove_xmp', $any($event.target).checked)">Catalog XMP</label>
+                  <button class="wide-action" (click)="removeMetadata()" [disabled]="busy()">Remove selected metadata</button>
+                  <button class="wide-action" (click)="metadataRemovalOpen.set(false)" [disabled]="busy()">Cancel metadata removal</button>
+                } @else {
+                  <button class="wide-action" (click)="startMetadataRemoval()" [disabled]="busy()">Remove PDF metadata</button>
+                }
+                <button class="wide-action" (click)="downloadMetadataJson()">Download metadata JSON</button>
+              </div>
+            }
+            <button class="wide-action" (click)="download()">Download current PDF</button>
+          } @else { <p class="panel-empty">Select or open a document to see its properties.</p> }
+        } @else if (activePanel() === 'pages') {
+          @if (selectedDocument(); as doc) {
+            <div class="page-summary">{{ doc.page_count }} page{{ doc.page_count === 1 ? '' : 's' }}</div>
+            @for (index of pageNumbers(doc.page_count); track index) { <button class="page-item" [class.active]="page() === index" (click)="page.set(index)"><span>{{ index }}</span><small>Page {{ index }}</small></button> }
+          } @else { <p class="panel-empty">Page thumbnails appear after opening a document.</p> }
+        } @else if (activePanel() === 'objects') {
+          @if (selectedDocument(); as doc) {
+            <div class="page-summary">Page {{ page() }} · {{ pageObjects().length }} objects</div>
+            @for (object of pageObjects(); track object.handle) {
+              <article class="object-item">
+                <strong>{{ object.kind === 'text_run' ? 'Text' : object.kind === 'image' ? 'Image' : object.kind === 'link' ? 'Link' : 'Shape' }}</strong>
+                <span>{{ objectLabel(object) }}</span>
+                @if (object.bounds; as bounds) { <small>{{ bounds[0] }}, {{ bounds[1] }} — {{ bounds[2] }}, {{ bounds[3] }} pt</small> }
+                @if (object.kind === 'image') {
+                  <div class="object-actions"><button (click)="transformImage(object)" [disabled]="busy()">Move / resize</button><button (click)="deleteImage(object)" [disabled]="busy()">Delete</button></div>
+                } @else if (object.kind === 'shape') {
+                  <div class="object-actions">@if (object.editable) { <button (click)="transformShape(object)" [disabled]="busy()">Move / resize</button> }<button (click)="deleteShape(object)" [disabled]="busy()">Delete</button></div>
+                  <small>{{ object.limitation }}</small>
+                } @else { <small>{{ object.limitation }}</small> }
+              </article>
+            } @empty { <p class="panel-empty">No text, image, shape, or external link objects were found on this page.</p> }
+            <button class="wide-action" (click)="refreshPageObjects(doc.document_id, page())">Refresh objects</button>
+          } @else { <p class="panel-empty">Open a PDF to inspect page objects.</p> }
+        } @else if (activePanel() === 'convert') {
+          @if (selectedDocument()) {
+            <p class="panel-empty">Choose an action for the open PDF.</p>
+            <button class="wide-action" (click)="extractPages()">Extract pages</button>
+            <button class="wide-action" (click)="splitPdf()">Split PDF</button>
+            <button class="wide-action" (click)="mergeOpenDocuments()" [disabled]="documents().length < 2">Merge open PDFs</button>
+            <button class="wide-action" (click)="searchText()">Find text</button>
+            <button class="wide-action" (click)="exportText()">Export text</button>
+            <button class="wide-action" (click)="exportImages('png')">Export pages as PNG</button>
+            <button class="wide-action" (click)="download()">Download PDF</button>
+          } @else { <p class="panel-empty">Open a PDF to use conversion and export actions.</p> }
+        } @else {
+          <p class="panel-empty">Document protection tools are not available in this web edition yet. Encryption, signatures and redaction are not implied by this panel.</p>
+        }
+      </aside>
+    }
+  </main>
+</div>

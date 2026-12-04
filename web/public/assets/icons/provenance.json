@@ -1,0 +1,94 @@
+{
+  "source_repository": "https://github.com/storytold/pdfcraft",
+  "source_commit": "65eaacb6bf057daedf9e48f0fe203f14bcd08fe6",
+  "license_file": "LICENSE-lucide.txt",
+  "upstream": "Lucide static v1.49.0",
+  "license": "ISC AND MIT (Feather-derived icons)",
+  "assets": [
+    {
+      "file": "text-select.svg",
+      "source_path": "assets/icons/text-select.svg",
+      "sha256": "185cee1a1c40a816ff26844bf248311a4e84676b346d0094d4d546db6db943a8"
+    },
+    {
+      "file": "square-dashed-mouse-pointer.svg",
+      "source_path": "assets/icons/square-dashed-mouse-pointer.svg",
+      "sha256": "01f48e7e8757bdcc015741a543530bf97a7815647c5dc20450a2d26501bb94ff"
+    },
+    {
+      "file": "type.svg",
+      "source_path": "assets/icons/type.svg",
+      "sha256": "82c514732330f9c36c0f1f7fd1034634fa6ad21ba2016ffa76cf5d9608c3d6b1"
+    },
+    {
+      "file": "image-plus.svg",
+      "source_path": "assets/icons/image-plus.svg",
+      "sha256": "ed4944f92b6f84af9e32acabe238a659330847fcd75ad81b20865ac27e108732"
+    },
+    {
+      "file": "settings-2.svg",
+      "source_path": "assets/icons/settings-2.svg",
+      "sha256": "0deae2e31f13e1550b39dedd1fa8e3e6b7dd68fdd8f5680c06c761416eb46196"
+    },
+    {
+      "file": "files.svg",
+      "source_path": "assets/icons/files.svg",
+      "sha256": "8d8fa5955c5e9c86a1104936b1288958f77c6c9b68288d4404299e7817e47b66"
+    },
+    {
+      "file": "maximize.svg",
+      "source_path": "assets/icons/maximize.svg",
+      "sha256": "f55ca094be0970b29367eb285ec640360402ae73a19894f0d59ebd4873df75e4"
+    },
+    {
+      "file": "minimize.svg",
+      "source_path": "assets/icons/minimize.svg",
+      "sha256": "fe917d6144a9aed9a5297cb28addb9e582ac591a8f1c498a55aecea9b5c1783e"
+    },
+    {
+      "file": "columns-2.svg",
+      "source_path": "assets/icons/columns-2.svg",
+      "sha256": "6198d8a47ed17aeff727ba07da1ec0ae35fc33d4509a7b2b486e4934f2ba8e56"
+    },
+    {
+      "file": "rows-3.svg",
+      "source_path": "assets/icons/rows-3.svg",
+      "sha256": "401a4ceb06a88210638e3264e05f2a5281acad42df5c96363160db75f7fd105a"
+    },
+    {
+      "file": "book-open.svg",
+      "source_path": "assets/icons/book-open.svg",
+      "sha256": "2ec21196b84989fe072c282b94060cf244eaba4cf21f63c08aa587ee326fec71"
+    },
+    {
+      "file": "file-input.svg",
+      "source_path": "assets/icons/file-input.svg",
+      "sha256": "2a47f8ccd404b40e4be1192ef9d64f52da351843806af233e803c67e5957078e"
+    },
+    {
+      "file": "file-plus-2.svg",
+      "source_path": "assets/icons/file-plus-2.svg",
+      "sha256": "08538fb09dbf314c36941949b4c3c41d250a127283d487d8557115768a996ee1"
+    },
+    {
+      "file": "trash-2.svg",
+      "source_path": "assets/icons/trash-2.svg",
+      "sha256": "6758190a97e7cd6b857e0cf244130726265643a5adfffe3df1ace2792e1ecd16"
+    },
+    {
+      "file": "replace.svg",
+      "source_path": "assets/icons/replace.svg",
+      "sha256": "1ab8cdcc42f7e5e20d4fe19988a78790146edfb749cb6e9269cfda58aeb1dddb"
+    },
+    {
+      "file": "panel-right.svg",
+      "source_path": "assets/icons/panel-right.svg",
+      "sha256": "327d197328f9feb1f88c36c9db04e9b00fe717d877459f92fcd892f5e4c349fa"
+    },
+    {
+      "file": "panel-left.svg",
+      "source_path": "assets/icons/panel-left.svg",
+      "sha256": "bafd841b89deadd12a571ba9e7d15473751dc51f46e857f7c2ab09a32bd01a79"
+    }
+  ]
+}

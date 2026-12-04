@@ -1,5 +1,36 @@
 # Native desktop end-to-end baseline
 
+## Native MVP image gestures and text insertion (2026-12-03)
+
+- Created a disposable one-page Letter PDF and PNG image under `_mvp_ui_fixture/` and opened the PDF in the native Windows application.
+- Organize → Add Image to Current Page inserted a visible image. At 100% zoom the page was clipped vertically and a click outside the displayed page reported “No supported image at that point.” After Fit Page, Select Supported Image by Click selected the inserted image; dragging its body moved it, dragging the lower-right handle resized it, and Organize → Delete Selected Image removed it after confirmation.
+- Organize → Add Text to Current Page inserted visible “MVP native text”; the status bar reported “Add Text complete.”
+- These are direct native UI observations on the disposable in-memory document. No Save As or saved-output reopen was performed in this pass; those persistence checks are covered by the real-PDF Qt integration workflow below. The earlier coordinate-mapping miss on `p3edited.pdf` is superseded for image gesture verification by this successful fitted-page interaction.
+- Full automated suite on this workspace: **115 passed**. Ruff check passed, Ruff format check passed (66 files), and mypy passed (21 source files).
+
+## MVP native selection check (2026-12-03)
+
+- Launched the workspace TechnoPDF Studio entry point through the Windows app surface and opened the existing `p3edited.pdf` fixture. The native window showed its single rendered page, thumbnails, and the Organize editing actions.
+- Enabled **Select Supported Image by Click**. The computer-use coordinate action did not land on the image within the canvas; the app reported “No supported image at that point.” A second coordinate attempt was blocked by a target-window mapping error.
+- No edit was committed and no output was written. This is a failed verification attempt, not evidence of a product selection defect or a successful native image-edit workflow. The service/offscreen Qt tests remain the available evidence for the supported selection path.
+- Result: the earlier click-selection attempt failed due to the page being clipped and is superseded by the later successful fitted-page gesture check above. Native save/reopen remains open. The initial automated run had 102 passed; the current workspace run has 115 passed.
+
+## P3 Qt mouse-event and persistence recovery (2026-12-03)
+
+- Added-text drag coverage now exercises a real `_PageCanvas` mouse press/move/release sequence. `test_canvas_drag_moves_added_text_with_preview_cancel_history_and_save_reopen` verifies live preview, one committed revision, unchanged neighboring and source-authored text, Escape cancellation, undo/redo, a second move at 130% zoom, native Save As action, close/reopen, pypdf extraction/bounds, PDFium rendering and unchanged source hash.
+- The paired service test verifies `text_transform_added` moves only the matching TechnoPDF-tagged text block, preserves other content and rejects stale handles and unsupported page geometry. This does not support dragging source-authored text.
+- A fresh native Windows attempt on the previous selection path created two visible added-text blocks and enabled Organize → Select Text to Move/Replace by Click. Both clicks reported “No text run at that point”; no drag or save/reopen succeeded. The handler was changed to hit-test TechnoPDF-tagged blocks before requiring generic extracted text runs. The regression test removes generic text-run inventory and confirms added text can still be selected and dragged. A fresh native retest could not be completed because CUA rejected clicks as outside the app window. Native status after the fix is therefore unverified, not passed.
+- Final automated checks after the fix: full pytest **117 passed**; Ruff check passed; Ruff format check passed (66 files); mypy passed (21 source files); manifest JSON and `git diff --check` passed. `uv build --offline` passed and produced the sdist and wheel.
+
+- Reproducible Windows launch command: `.venv\Scripts\technopdf-studio.exe p3edited.pdf` (the native attempt in this session launched the same project entry point through the Windows app surface).
+
+- Added real Qt mouse press/move/release interaction tests on `_PageCanvas`; they deliver events to the widget instead of calling the selection or gesture handlers directly. Image selection and outside-click deselection passed at 50%, 100%, 150% and 200% zoom for portrait and landscape pages, with scrollbar offsets at higher zoom. Pixmap device-pixel ratios 1.5 and 2.0 passed using device-independent widget coordinates. Rotated pages and nonzero CropBox origins fail with the explicit supported-geometry refusal and do not select or mutate content.
+- The integrated real-PDF Qt workflow selected an image, resized it by mouse drag, verified revision change, undo and redo, selected and replaced an isolated Courier WinAnsi source line on a separate page, invoked the actual Save As QAction/handler with a controlled dialog result, closed the tab and reopened the saved output through `MainWindow.open_path`.
+- Independent checks after reopen: pypdf finds two pages and the replacement `VWXYZ` (not `ABCDE`); content inventory reports the image bounds `(40, 480, 140, 560)` on page 2; PDFium renders the page at 612×792; the original source SHA-256 is unchanged. The Save As handler's output and atomic session behavior are exercised without bypassing it.
+- `docs/evidence/p3/qt-image-selected.png`, `qt-image-resized.png`, `qt-text-selected.png`, and `qt-saved-reopened.png` are window captures from this Qt integration run. They are application-widget captures, not Windows desktop screenshots.
+- The earlier coordinate mismatch is not enough to explain the new native text-selection failure: the pointer was visibly over each text block, but selection still failed. The Qt tests verify the application-side local-coordinate path and added-text drag behavior. They also caught and fixed two genuine defects: outside-click deselection was missing, and tab close removed the working revision before closing PDFium's file handle.
+- Result: Qt selection/edit/save/reopen and tagged added-text dragging are verified. Native text dragging is not verified and the current manual attempt fails at hit testing; MVP remains in progress. Latest gate totals are recorded in `STATUS.md` after rerun.
+
 ## Scope
 
 This is an incremental native end-to-end report, not full product acceptance. It records actual native interactions performed and the remaining per-feature evidence gaps. No Rust tests were executed in this phase.
@@ -71,3 +102,24 @@ For each supported UI workflow: capture screenshot(s), identify the action and i
 - Attempted to open the existing workspace fixture `p3edited.pdf` through File > Open. The Windows common dialog exposed the file-name field in its accessibility tree, but automation input was not accepted by the control. The dialog was canceled without opening or modifying a PDF.
 - Result: native selection, rotation dialog and save/reopen are **not verified** in this run. The corresponding real-PDF offscreen Qt dialog cancel/success test and service/executor PDF output checks pass. This native attempt does not replace the existing successful native P3 workflow for added text and image move/resize.
 - Follow-up 2026-11-30: relaunched the native app and retried opening `p3edited.pdf` by navigating the common dialog to the workspace and entering the fixture name. The common dialog continued to ignore filename input; it was canceled and no document was changed. Native image rotation/replacement remain unverified.
+
+## Native Windows UI shell check — 2026-12-03
+
+- Launched the workspace app with the existing `p3-textmove-mvp.pdf` fixture through `python -m technopdf`.
+- Accessibility inspection confirmed the compact Menu/Home/Open header, movable PDF tab, Read/Edit/Convert/E-Sign navigation, command search, narrow tool rails, lower-edge page/zoom controls, and the single-page selector.
+- Opened the Home surface and confirmed it exposes Open PDF, New Blank PDF, Create from Text, and Create from Images. Opened the Properties inspector and page thumbnails rail. No document operation was invoked; the fixture was not modified or saved.
+- Reviewed the live application screenshot against the supplied PDFCraft reference. The document tabs now occupy a separate top row with Home and Open; compact workspace navigation is below. Continuous/two-up modes and icon treatment still differ. This is a shell slice, not a visual parity claim. The live screenshot was not archived as a repository artifact.
+- Automated regression gates: full suite **122 passed**; Ruff check/format and mypy passed. Other native Windows workflows remain unverified.
+- A later read of the live window unexpectedly showed an unsaved Insert Blank Page dialog. No further interaction or save was performed; this state was not caused by the read-only screenshot/AX calls as far as the available evidence shows.
+
+
+## Native multipage reading — 2026-12-03
+
+Launched `.venv/Scripts/python.exe -m technopdf docs/evidence/reading-2026-12-03/reading-fixture.pdf`. Through CUA selected Two-page, observed rendered page 1 and page 2 side by side; selected Continuous and scrolled the canvas, observing page 2 below page 1. Tab remained clean with six pages. SVG tool icons visibly rendered. Initial unmaximized window extended below screen; maximized before controlling the lower-edge selector. An element click lacked input geometry; fresh screenshot coordinates were used. No Insert Blank Page or Text Position dialog appeared in this controlled sequence. Their earlier cause remains unresolved.
+
+Offscreen Qt tests separately cover all four modes, cover pairing, spread navigation, single-page return, stale render handling, indicator reentrancy, exclusive selection and delayed-command page/revision capture. Additional real-PDF inspector test changes font size, deletes added text, undoes, saves and independently reopens the output while preserving source bytes. These automated checks do not establish native Windows text-property UI completion.
+
+## Native editing retest availability — 2026-12-04
+
+- Attempted to launch `.venv\Scripts\technopdf-studio.exe p3-textmove-mvp.pdf`. Windows reported the TechnoPDF process with a nonzero main-window handle, but the available CUA window inventory exposed only ChatGPT, Podman Desktop and Chrome. `getApp` rejected the Windows handle because it was absent from that inventory.
+- No native UI action was sent and no document was saved or changed. Native text-selection and text-property/save workflow remain unverified in this pass. The real-PDF offscreen Qt tests remain the current evidence; they are not substituted for native Windows evidence.

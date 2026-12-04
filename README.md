@@ -18,4 +18,27 @@ See [docs/PLAN.md](docs/PLAN.md) for the phased roadmap, [docs/STATUS.md](docs/S
 
 The `references/` directory is for read-only upstream analysis and is excluded from source distributions. Upstream notices and dependency review records are in `licenses/`.
 
+## Optional local browser edition
+
+The Angular browser shell is separate from the native desktop. From the project root, install the local API extra and start the loopback-only API:
+
+```powershell
+uv sync --extra web
+technopdf-local-api
+```
+
+The API binds only to `127.0.0.1` and prints a random per-run token once. In a second terminal, run the web client:
+
+```powershell
+cd web
+npm ci
+npm start
+```
+
+Open `http://127.0.0.1:4200` and enter the loopback URL and token. The current web slice supports opening, listing, creating and closing local sessions, and downloading PDFs. The placeholder clearly states that page rendering is not implemented yet; PDF.js is planned next. The API rejects non-loopback clients, hosts and origins, and is not suitable for reverse proxies, self-hosting or remote deployment.
+
 Deep Agents/OpenAI-Gemini BYOK and MCP are suspended and are not part of the active editor roadmap unless separately authorized.
+
+## MVP boundary
+
+The MVP is the offline native viewer, page organization, blank/text/image creation, insertion of text/images, undo/redo, safe Save As, and the explicitly supported content edits above. Content edits must stay within the documented per-object support matrix and refuse unsupported PDFs without changing the session. Annotations, forms, signatures, redaction, OCR, Office conversion, AI/MCP, and general-purpose text styling are outside the MVP. The MVP is still in progress until P3's native editing workflow and output verification gate is met; see `docs/STATUS.md`.

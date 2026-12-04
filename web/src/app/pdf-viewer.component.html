@@ -1,0 +1,26 @@
+<div #pagesHost class="page-scroller" [class.single]="layout === 'single'" [class.two-up]="layout === 'two-up'" [class.continuous]="layout === 'continuous'" [class.two-up-continuous]="layout === 'two-up-continuous'" aria-label="PDF pages">
+  @if (error()) {
+    <div class="viewer-message error" role="alert">{{ error() }}</div>
+  } @else if (!source) {
+    <div class="viewer-message">Open or create a PDF to view its pages.</div>
+  } @else {
+    <div class="page-list" [class.spread]="layout === 'two-up' || layout === 'two-up-continuous'" [class.paged]="layout === 'single' || layout === 'two-up'">
+      @for (pageNumber of pageNumbers(); track pageNumber) {
+        <div #pageSlot class="page-slot" [attr.data-page-number]="pageNumber" [id]="'page-slot-' + pageNumber" [style.aspect-ratio]="aspectRatio(pageNumber)" [attr.aria-label]="'Page ' + pageNumber">
+          <canvas aria-hidden="true"></canvas>
+          @for (link of linksForPage(pageNumber); track link.url + link.left + link.top) {
+            <a class="pdf-link-overlay" [href]="link.url" target="_blank" rel="noopener noreferrer" [attr.aria-label]="'Open external PDF link ' + link.url" [title]="link.url" [style.left.px]="link.left" [style.top.px]="link.top" [style.width.px]="link.width" [style.height.px]="link.height"></a>
+          }
+          @for (note of notesForPage(pageNumber); track note.id) {
+            <button class="pdf-note-overlay" [class.open]="openNoteId() === note.id" [attr.aria-expanded]="openNoteId() === note.id" [attr.aria-label]="'Review note: ' + note.contents" [style.left.px]="note.left" [style.top.px]="note.top" (click)="toggleNote(note.id)">
+              <span class="pdf-note-icon" aria-hidden="true">✎</span>
+              @if (openNoteId() === note.id) { <span class="pdf-note-content">{{ note.contents }}</span> }
+            </button>
+          }
+          <span class="page-number">{{ pageNumber }}</span>
+        </div>
+      }
+    </div>
+  }
+</div>
+@if (loading()) { <div class="loading" role="status">Loading PDF…</div> }

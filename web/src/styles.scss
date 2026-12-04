@@ -1,0 +1,67 @@
+@use './app/tokens';
+
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font-family: Inter, "Segoe UI", Arial, sans-serif; background: var(--tp-dark-window); color: var(--tp-dark-text); -webkit-font-smoothing: antialiased; }
+
+/* Keep every native form control legible in either Studio theme, including
+   controls inside tool dialogs and dynamically rendered child components. */
+html body .studio :is(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="color"]), select, textarea) {
+  color: var(--field-text);
+  background-color: var(--field);
+  border: 1px solid var(--field-border);
+  border-radius: 5px;
+}
+html body .studio :is(input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="color"]), select, textarea):hover:not(:disabled) {
+  background-color: var(--field-hover);
+  border-color: var(--muted);
+}
+html body .studio :is(input, textarea)::placeholder { color: var(--field-placeholder); opacity: 1; }
+html body .studio input:-webkit-autofill,
+html body .studio input:-webkit-autofill:hover,
+html body .studio input:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--field-text);
+  caret-color: var(--field-text);
+  box-shadow: 0 0 0 1000px var(--field) inset;
+}
+html body .studio input[type="color"] { width: 42px; min-height: 30px; padding: 3px; background: var(--field); border: 1px solid var(--field-border); border-radius: 5px; }
+html body .studio input[type="range"],
+html body .studio input[type="checkbox"],
+html body .studio input[type="radio"] { accent-color: var(--accent); }
+html body .studio :is(input, select, textarea):disabled { color: var(--muted); opacity: .72; cursor: not-allowed; }
+html body .studio :is(input, textarea):read-only { color: var(--field-text); }
+html body .studio option { color: var(--field-text); background: var(--field); }
+html body .studio :is(input, select, textarea):focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+html body .studio .toolbox-search,
+html body .studio .connection-bar input,
+html body .studio .editor-dialog input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="color"]) {
+  color: var(--field-text);
+  background-color: var(--field);
+  border-color: var(--field-border);
+}
+
+.studio .tool-catalog { z-index: 2; display: flex; flex: 0 0 264px; flex-direction: column; min-width: 0; overflow: hidden; background: var(--chrome); border-right: 1px solid var(--border); }
+.studio .tool-catalog.collapsed { flex-basis: 42px; }
+.studio .tool-catalog > header { display: flex; align-items: center; gap: 8px; min-height: 46px; padding: 0 12px; border-bottom: 1px solid var(--border); }
+.studio .tool-catalog > header strong { flex: 1; font-size: 13px; }
+.studio .tool-catalog > header span { padding: 2px 6px; color: var(--muted); background: var(--window); border-radius: 10px; font-size: 10px; }
+.studio .tool-catalog > header button { width: 24px; height: 24px; border-radius: 4px; }
+.studio .toolbox-search { margin: 12px 10px 8px; height: 34px; padding: 0 10px; color: var(--field-text); background: var(--field); border: 1px solid var(--field-border); border-radius: 6px; }
+.studio .toolbox-shortcuts,.studio .toolbox-categories { display: flex; gap: 4px; padding: 0 8px 8px; overflow-x: auto; }
+.studio .toolbox-shortcuts button,.studio .toolbox-categories button { flex: 0 0 auto; padding: 6px 8px; color: var(--muted); background: var(--window); border-radius: 5px; font-size: 10px; }
+.studio .toolbox-shortcuts button.active,.studio .toolbox-categories button.active { color: var(--text); background: var(--selected); }
+.studio .toolbox-list { flex: 1; overflow: auto; padding: 2px 8px 12px; }
+.studio .tool-card { display: flex; align-items: flex-start; gap: 4px; margin: 3px 0; padding: 3px; border: 1px solid transparent; border-radius: 6px; }
+.studio .tool-card:hover { background: var(--hover); border-color: var(--border); }
+.studio .tool-card-run { display: flex; flex: 1; min-width: 0; flex-direction: column; align-items: flex-start; gap: 4px; padding: 7px; text-align: left; }
+.studio .tool-card-run strong { font-size: 12px; font-weight: 550; }
+.studio .tool-card-run small { color: var(--muted); font-size: 10px; line-height: 1.35; }
+.studio .tool-card-run:disabled { opacity: .48; cursor: not-allowed; }
+.studio .tool-favorite { padding: 5px; color: var(--muted); font-size: 15px; }
+.studio .tool-favorite[aria-pressed="true"] { color: #f4b942; }
+.studio .toolbox-empty { padding: 12px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+
+@media (max-width: 780px) {
+  .studio .tool-catalog { position: absolute; top: 0; bottom: 0; left: var(--tp-rail-width-px); width: min(264px, calc(100vw - 70px)); }
+  .studio .tool-catalog.collapsed { width: 42px; }
+}
